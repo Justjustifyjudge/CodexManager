@@ -1,0 +1,890 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""ManagerAgent v7 · 轻量在线对话 + 静态多视图看板入口（低资源）。
+
+设计约束（I15/I16/I17）：
+  - 不加载 ManagerKernel、不调用 DS1214/Codex、不渲染或维护项目看板
+  - 单线程 HTTPServer，空闲 ~10MB、0% CPU
+  - POST 仅原子入队，随后拉起一次性短命进程 cli.py --drain-inbox 处理并退出
+  - GET /api/conversation 按字节 offset 只读增量会话（O(增量)，无 SSE 长连接）
+  - GET /dashboard 及 /dashboard/*.html 只读直出 Manager 已渲染的静态站点
+  - token 保护，仅绑定 127.0.0.1
+"""
+import html
+import json
+import os
+import secrets
+import subprocess
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+BASE = Path(__file__).resolve().parent
+sys.path.insert(0, str(BASE))
+
+from inbox import MessageQueue
+from conversation import ConversationLog
+from action_trace import ActionTrace
+from store import Store, clip, redact
+
+TOKEN_PATH = BASE / "ui_token.txt"
+PID_PATH = BASE / "input_server.pid"
+
+ROLE_LABEL = {"human": "你", "manager": "Manager", "system": "系统"}
+ROLE_GLYPH = {"human": "你", "manager": "M", "system": "!"}
+
+SKIP_LABELS = {
+    "codex_model_working": "Codex 模型工作中",
+    "codex_model_working_before_dispatch": "派发前发现模型工作",
+    "codex_running": "Codex 进程在（旧口径）",
+    "paused_codex_network_error": "网络错误暂停中",
+    "human_pause": "人工暂停中",
+    "await_human": "等待人类裁决",
+    "no_new_summary": "无新摘要",
+    "guard_redline": "护栏红线降级",
+    "initialized": "已建立基线",
+    "hold": "暂不推进",
+    "a3_redline": "A3 红线硬拦",
+}
+
+
+def _design_css():
+    try:
+        return (BASE / "assets" / "style.css").read_text(encoding="utf-8")
+    except Exception:
+        return "body{font-family:system-ui,sans-serif;margin:0;background:#f5f6f8;color:#1d2330}"
+
+
+def get_token():
+    if TOKEN_PATH.exists():
+        return TOKEN_PATH.read_text(encoding="utf-8").strip()
+    tok = secrets.token_hex(16)
+    TOKEN_PATH.write_text(tok + "\n", encoding="utf-8")
+    try:
+        TOKEN_PATH.chmod(0o600)
+    except Exception:
+        pass
+    return tok
+
+
+def lightweight_status(queue):
+    """只读若干小 JSON，零内核加载；失败降级为空状态，不影响输入框。"""
+    store = queue.store
+    try:
+        st = store.load_json(store.path("state.json"), {}) or {}
+        tree = store.load_json(store.path("direction_tree/tree.json"), {}) or {}
+        projects = tree.get("projects") or {}
+        p = projects.get("DemoProject") or (next(iter(projects.values()), {}) if projects else {})
+        presence = store.load_json(store.path("human_presence.json"), {"mode": "online"}) or {}
+        questions = store.load_json(store.path("pending_questions.json"), {"items": []}) or {}
+        pending_q = len([x for x in (questions.get("items") or []) if x.get("state") == "pending"])
+        reviews = store.read_jsonl(store.path("direction_tree/pending_review.jsonl"))
+        pending_r = len([x for x in reviews if x.get("state") == "pending"])
+        ca = st.get("codex_activity") or {}
+        return {
+            "project": p.get("project") or "DemoProject",
+            "node": p.get("current_node") or "n_000_root",
+            "branch": p.get("current_branch"),
+            "rollback_point": p.get("rollback_point"),
+            "key_node_count": len(p.get("nodes") or []),
+            "presence": presence.get("mode", "online"),
+            "pending_reviews": pending_r,
+            "pending_questions": pending_q,
+            "pending_messages": queue.stats()["pending"],
+            "last_skip_reason": st.get("last_skip_reason"),
+            "last_skip_label": SKIP_LABELS.get(st.get("last_skip_reason"), st.get("last_skip_reason") or "-"),
+            "last_cycle_at": st.get("last_cycle_at"),
+            "paused_until": st.get("paused_until"),
+            "total_cycles": st.get("total_cycles", 0),
+            "total_advances": st.get("total_advances", 0),
+            "codex_model_working": bool(ca.get("busy")),
+            "codex_activity_reasons": ca.get("reasons") or [],
+            "codex_resident": ca.get("resident_process_count", 0),
+        }
+    except Exception:
+        return {"project": "DemoProject", "presence": "online", "pending_messages": 0,
+                "last_skip_label": "-", "codex_model_working": False}
+
+
+def queue_snapshot(queue):
+    """排队与置顶状态快照（只读小 JSON，零内核加载）。"""
+    st = queue.store.load_json(queue.store.path("state.json"), {}) or {}
+    ca = st.get("codex_activity") or {}
+    return {
+        "queued_busy": queue.queued_busy(),
+        "stats": queue.stats(),
+        "codex_model_working": bool(ca.get("busy")),
+    }
+
+
+FIELD_LABEL = {
+    "last_skip_reason": "跳过原因", "codex_running": "Codex 进程", "codex_model_working": "模型工作中",
+    "paused_now": "已暂停", "total_cycles": "周期数", "total_advances": "推进数",
+    "pending_human_reviews": "待裁决", "pending_questions": "待协商", "last_cycle_at": "最近周期",
+    "node": "节点", "branch": "枝", "rollback_point": "回滚点", "key_node_count": "关键节点",
+    "active_branch_count": "活跃枝", "presence": "在线状态", "pending_reviews": "待裁决",
+    "pending_messages": "队列", "action": "动作", "autonomy": "自治级别", "level": "授权级别",
+}
+
+
+def _kind_badge(item):
+    """把 kind / 内容映射成清晰的语义标签。"""
+    role = item.get("role") or "system"
+    text = str(item.get("text") or "")
+    if role == "human":
+        return ("方向指令" if text.startswith("/override") else
+                ("命令" if text.startswith("/") else "留言")), "accent"
+    if role == "manager":
+        origin = str(item.get("origin") or "")
+        if origin == "manager_queue_notice":
+            return "排队", "warn"
+        if origin == "manager_online_reply":
+            return "回复", "manager"
+        if "决策" in text or "开枝" in text or "冻结" in text:
+            return "决策", "manager"
+        if "裁决" in text or "等待" in text or "分歧" in text:
+            return "待协商", "warn"
+        if "hold" in text or "暂不推进" in text:
+            return "暂缓", ""
+        return "回执", "manager"
+    if "网络错误" in text or "暂停" in text:
+        return "网络暂停", "warn"
+    if "模型在工作" in text or "跳过" in text:
+        return "跳过", "warn"
+    return "系统", ""
+
+
+ORIGIN_LABEL = {
+    "human_input": "输入框",
+    "human_directive": "绝对方向",
+    "manager_reply": "Manager 回复",
+    "manager_online_reply": "Manager 回复",
+    "manager_queue_notice": "排队通知",
+    "manager_note": "Manager 判断",
+    "system_audit": "系统审计",
+}
+
+
+def _origin_chips(item):
+    """来源徽章：谁说的 / 来自哪条队列 / 是否历史回填，编号不进正文。"""
+    origin = str(item.get("origin") or "")
+    label = ORIGIN_LABEL.get(origin) or ("Manager" if item.get("role") == "manager" else "系统")
+    ref = item.get("reply_to") if origin == "manager_reply" else item.get("inbox_seq")
+    if ref not in (None, ""):
+        word = "回复" if origin == "manager_reply" else "队列"
+        label += " · %s #%s" % (word, ref)
+    tone = " accent" if item.get("role") == "human" else (" manager" if item.get("role") == "manager" else "")
+    chips = ['<span class="origin-chip%s">%s</span>' % (tone, html.escape(label))]
+    if item.get("backfilled"):
+        chips.append('<span class="origin-chip muted">回填</span>')
+    return "".join(chips)
+
+
+def _phase_sep(item, prev):
+    """历史回填段与实时会话段之间画分隔条，明确两套编号来源。"""
+    if prev is None:
+        return ""
+    cur = bool(item.get("backfilled"))
+    if cur == bool(prev.get("backfilled")):
+        return ""
+    label = "历史回填段 · 队列编号已归入来源标签" if cur else "实时会话段"
+    return '<div class="chat-sep">' + html.escape(label) + "</div>"
+
+
+def _fmt_value(k, v):
+    if isinstance(v, bool):
+        return "是" if v else "否"
+    if k == "last_skip_reason":
+        return SKIP_LABELS.get(str(v), str(v))
+    if k == "presence":
+        return "在线" if str(v) == "online" else "离线"
+    return str(v)[:80]
+
+
+def _structured_reply(text):
+    """Manager 回执若为 JSON，转为中文键值条；返回 (摘要 HTML, 折叠原始 JSON)。"""
+    s = str(text or "").strip()
+    if not (s.startswith("{") or s.startswith("[")):
+        return "", ""
+    try:
+        obj = json.loads(s)
+    except Exception:
+        return "", ""
+    if not isinstance(obj, dict):
+        return "", ""
+    parts = []
+    for k, v in obj.items():
+        if k not in FIELD_LABEL:
+            continue
+        val = _fmt_value(k, v)
+        tone = ""
+        if k == "last_skip_reason" and v not in (None, "", "hold"):
+            tone = " warn"
+        elif k in ("node", "branch", "rollback_point", "presence"):
+            tone = " ok"
+        parts.append(f'<span class="badge{tone}">{html.escape(FIELD_LABEL[k])} '
+                     f'<b>{html.escape(val)}</b></span>')
+    summary = '<div class="chat-kv">' + "".join(parts) + "</div>" if parts else ""
+    raw = '<details class="chat-detail"><summary>原始 JSON</summary><pre class="code-block">' + html.escape(
+        json.dumps(obj, ensure_ascii=False, indent=2)[:2500]) + "</pre></details>"
+    return summary, raw
+
+
+def render_event_html(item):
+    """左栏：Manager 判断与系统事件（左对齐卡片）。"""
+    role = item.get("role") or "system"
+    if role == "human":
+        return ""
+    label = ROLE_LABEL.get(role, "系统")
+    glyph = ROLE_GLYPH.get(role, "!")
+    ts = str(item.get("ts") or "")[5:19].replace("T", " ")
+    seq = item.get("seq", "")
+    text = str(item.get("text") or "")
+    tag, tone = _kind_badge(item)
+    summary, raw_reply = _structured_reply(text)
+    visible_text = "" if summary else text
+    body_html = summary + (f'<div class="chat-card">{html.escape(visible_text)}</div>' if visible_text else "")
+    detail = item.get("detail")
+    if isinstance(detail, dict) and detail:
+        try:
+            raw = html.escape(json.dumps(detail, ensure_ascii=False, indent=2)[:2500])
+            raw_reply += '<details class="chat-detail"><summary>详情</summary><pre class="code-block">' + raw + "</pre></details>"
+        except Exception:
+            pass
+    return (f'<div class="chat-msg {html.escape(role)}" data-seq="{html.escape(str(seq))}" '
+            f'data-origin="{html.escape(str(item.get("origin") or ""))}" '
+            f'data-day="{html.escape(str(item.get("ts") or "")[:10])}">'
+            f'<div class="chat-avatar">{html.escape(glyph)}</div>'
+            f'<div class="chat-content"><div class="chat-meta">'
+            f'<span class="chat-role">{html.escape(label)}</span>'
+            f'<span class="badge {html.escape(tone, 20)}">{html.escape(tag)}</span>'
+            f'{_origin_chips(item)}'
+            f'<span>{html.escape(ts)}</span><span class="mono">#{html.escape(str(seq))}</span></div>'
+            f'{body_html}{raw_reply}</div></div>')
+
+
+def render_human_html(item):
+    """右栏：人的留言与方向指令（右对齐气泡）。"""
+    if item.get("role") != "human":
+        return ""
+    text = str(item.get("text") or "")
+    ts = str(item.get("ts") or "")[5:19].replace("T", " ")
+    seq = item.get("seq", "")
+    tag, _tone = _kind_badge(item)
+    directive = " directive" if text.startswith("/override") else ""
+    return (f'<div class="human-bubble-row" data-seq="{html.escape(str(seq))}" '
+            f'data-origin="{html.escape(str(item.get("origin") or ""))}" '
+            f'data-day="{html.escape(str(item.get("ts") or "")[:10])}">'
+            f'<div class="human-meta"><span class="badge accent">{html.escape(tag)}</span>'
+            f'{_origin_chips(item)}'
+            f'<span>{html.escape(ts)}</span><span class="mono">#{html.escape(str(seq))}</span></div>'
+            f'<div class="human-bubble{directive}">{html.escape(text)}</div></div>')
+
+
+def _day_blocks(items, renderer, empty_text):
+    parts = []
+    last_day = None
+    prev = None
+    for x in items:
+        day = str(x.get("ts") or "")[:10]
+        if day and day != last_day:
+            parts.append(f'<div class="chat-day">{html.escape(day)}</div>')
+            last_day = day
+        sep = _phase_sep(x, prev)
+        if sep:
+            parts.append(sep)
+        rendered = renderer(x)
+        if rendered:
+            parts.append(rendered)
+        prev = x
+    return "\n".join(parts) or f'<div class="empty">{empty_text}</div>'
+
+
+def _steps_html(rows):
+    """把一个 turn 的执行步骤渲染为可折叠步骤卡。"""
+    if not rows:
+        return ""
+    rows = sorted(rows, key=lambda r: int(r.get("seq", 0) or 0))
+    parts = [f'<details class="trace-box"><summary>执行步骤 · {len(rows)} 步</summary><div class="trace-list">']
+    for r in rows:
+        cls = "ok" if r.get("ok", True) else "fail"
+        tstr = str(r.get("ts") or "")[11:19]
+        parts.append(
+            f'<div class="trace-row"><span class="trace-dot {cls}"></span>'
+            f'<span class="mono">{html.escape(str(r.get("action") or ""))}</span>'
+            f'<span>{html.escape(str(r.get("summary") or ""))}</span>'
+            f'<span class="trace-ts mono">{html.escape(tstr)}</span></div>'
+        )
+    parts.append("</div></details>")
+    return "".join(parts)
+
+
+def _queue_actions_html(seq):
+    seq = html.escape(str(seq))
+    return (f'<div class="queue-actions" data-seq="{seq}">'
+            f'<span class="mono muted">队列 #{seq}</span>'
+            f'<button type="button" class="btn sm" data-pin="{seq}">置顶</button>'
+            f'<button type="button" class="btn sm primary" data-force="{seq}">强制递交会话</button>'
+            f'</div>')
+
+
+def _dialog_blocks(items, traces, queue_state=None):
+    """主对话流：按时间交错呈现你的输入与 Manager 回复，并挂接执行步骤卡。"""
+    by_turn = {}
+    for t in (traces or []):
+        tid = str(t.get("turn_id") or "")
+        if tid:
+            by_turn.setdefault(tid, []).append(t)
+    parts = []
+    last_day, prev = None, None
+    for x in items:
+        day = str(x.get("ts") or "")[:10]
+        if day and day != last_day:
+            parts.append(f'<div class="chat-day">{html.escape(day)}</div>')
+            last_day = day
+        sep = _phase_sep(x, prev)
+        if sep:
+            parts.append(sep)
+        rendered = render_human_html(x) if x.get("role") == "human" else render_event_html(x)
+        if rendered:
+            tid = str(x.get("turn_id") or "")
+            steps = _steps_html(by_turn.get(tid)) if tid else ""
+            actions = _queue_actions_html(x.get("inbox_seq")) if x.get("origin") == "manager_queue_notice" else ""
+            parts.append(rendered + (f'<div class="trace-slot">{steps}{actions}</div>' if (steps or actions) else ""))
+        prev = x
+    return "\n".join(parts) or '<div class="empty">暂无对话。输入一句指令，Manager 会即时判断并汇报执行步骤。</div>'
+
+
+def render_input_page(token, poll_ms=1500, initial_items=None, initial_offset=0,
+                      status=None, initial_trace=None, trace_offset=0, queue_state=None):
+    initial_items = initial_items or []
+    status = status or {}
+    status_json = json.dumps(status, ensure_ascii=False).replace("<", "\\u003c")
+    queue_json = json.dumps(queue_state or {}, ensure_ascii=False).replace("<", "\\u003c")
+    trace_json = json.dumps(initial_trace or [], ensure_ascii=False).replace("<", "\\u003c")
+    last_backfilled = bool(initial_items[-1].get("backfilled")) if initial_items else None
+    thread_html = _dialog_blocks(initial_items, initial_trace or [], queue_state)
+    template = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ManagerAgent · 人机对话</title><style>__CSS__
+body.chat-page .topbar-inner{max-width:1440px}
+body.chat-page .nav a.active{background:var(--accent-soft);color:var(--accent);font-weight:600}
+.thread-wrap{scroll-behavior:smooth}
+.origin-chip{display:inline-flex;align-items:center;font-size:10.5px;padding:1px 6px;border-radius:5px;background:var(--surface-3);color:var(--text-2);border:0.5px solid var(--border)}
+.origin-chip.accent{background:var(--accent-soft);color:var(--accent)}
+.origin-chip.manager{background:var(--manager-soft);color:var(--manager)}
+.origin-chip.muted{background:transparent;color:var(--muted)}
+.chat-sep{display:flex;align-items:center;gap:8px;margin:10px 0 6px;font-size:10.5px;color:var(--muted)}
+.chat-sep::after{content:"";flex:1;height:1px;background:var(--border)}
+.hide-sys .chat-msg[data-origin="system_audit"]{display:none}
+.pane-toggle{display:flex;align-items:center;gap:5px;font-size:11px;color:var(--muted);cursor:pointer;white-space:nowrap}
+.pane-toggle input{margin:0}
+.trace-slot{margin:0 0 10px 38px}
+.trace-box{border:0.5px solid var(--border);border-radius:var(--border-radius-md);background:var(--muted);padding:5px 9px;font-size:11px;color:var(--muted)}
+.trace-box summary{cursor:pointer;color:var(--text-2);font-weight:500}
+.trace-list{margin-top:6px;display:flex;flex-direction:column;gap:4px}
+.trace-row{display:flex;align-items:baseline;gap:7px;line-height:1.45;color:var(--text-2)}
+.trace-dot{width:6px;height:6px;border-radius:50%;background:var(--ok);flex:0 0 auto}
+.trace-dot.fail{background:var(--warn)}
+.trace-ts{margin-left:auto;color:var(--muted)}
+.queue-actions{display:flex;align-items:center;gap:7px;margin-top:6px;padding:6px 9px;border:0.5px dashed var(--warn);border-radius:var(--border-radius-md);background:var(--warn-soft)}
+.queue-actions .btn{padding:3px 9px;font-size:11px}
+.queue-empty{font-size:11px;color:var(--muted);line-height:1.6}
+.queue-item{padding:7px 9px;margin-bottom:6px;border:0.5px solid var(--border);border-radius:var(--border-radius-md);background:var(--background);font-size:11.5px;line-height:1.5}
+</style></head><body class="chat-page">
+<header class="topbar"><div class="topbar-inner">
+  <div class="brand"><span class="brand-mark">&gt;</span><span>ManagerAgent 人机对话</span>
+  <span class="brand-sub">你说 · Manager 判断并执行 · 步骤可见</span></div>
+  <nav class="nav"><a href="/" class="active">人机对话</a><a href="/dashboard">项目看板</a>
+    <a href="/dashboard/tree.html">方向树</a><a href="/dashboard/activity.html">运行与治理</a></nav>
+  <div class="topmeta"><span class="dot" style="color:var(--ok)"></span>低资源模式</div>
+</div></header>
+<div class="chat-status" id="status"></div>
+<div class="chat-banner" id="banner"></div>
+<div class="chat-main">
+  <section class="chat-left">
+    <div class="pane-head"><div><h2>与 Manager 对话</h2><span class="pane-sub">指令 · 回复 · 执行步骤</span></div>
+      <div style="display:flex;align-items:center;gap:8px">
+        <label class="pane-toggle"><input type="checkbox" id="hideSys"> 隐藏系统审计</label>
+        <span class="badge" id="eventCount">0</span></div></div>
+    <div class="thread-wrap" id="thread">__THREAD__</div>
+    <button class="btn sm" id="bottom">↓ 回到底部</button>
+  </section>
+  <aside class="chat-right">
+    <div class="pane-head"><div><h2>治理与排队</h2><span class="pane-sub">当前状态 · 待递交消息</span></div>
+      <span class="badge accent" id="queueCount">0</span></div>
+    <div class="side-panel">
+      <div class="side-title">排队中的消息</div>
+      <div id="queuePanel" class="queue-empty">暂无排队消息</div>
+      <div class="side-title" style="margin-top:12px">当前治理状态</div>
+      <div class="side-grid" id="sideStatus"></div>
+      <div class="side-title" style="margin-top:12px">快捷指令</div>
+      <div class="quick-cmds">
+        <button type="button" class="chip" data-cmd="/init">/init</button>
+        <button type="button" class="chip" data-cmd="/tree">/tree</button>
+        <button type="button" class="chip" data-cmd="/status">/status</button>
+        <button type="button" class="chip" data-cmd="/dashboard">/dashboard</button>
+        <button type="button" class="chip" data-cmd="/help">/help</button>
+      </div>
+    </div>
+  </aside>
+</div>
+<div class="composer"><div class="chat-composer-inner">
+  <form class="composer-box" id="f"><span class="composer-prompt">&gt;</span>
+    <input type="text" id="text" placeholder="输入方向指令或命令，回车即入队…" autocomplete="off" required>
+    <button class="btn primary" type="submit">发送</button></form>
+  <div class="chat-composer-row">
+    <input class="input" style="max-width:420px" type="text" id="overrides" placeholder="可选覆盖键：branch:b_b_method,autonomy:*.exploration">
+    <span class="chat-composer-hint">/override &lt;方向&gt; · /confirm &lt;id&gt; · /rollback &lt;node&gt; · /presence online|offline · /pause · /resume · /cycle</span>
+  </div>
+</div></div>
+<script>
+const TOKEN = __TOKEN__;
+const POLL_MS = __POLL_MS__;
+let offset = __OFFSET__, traceOffset = __TRACE_OFFSET__;
+let status = __STATUS__, queueState = __QUEUE__;
+const thread = document.getElementById('thread');
+const queuePanel = document.getElementById('queuePanel');
+const statusEl = document.getElementById('status');
+const sideEl = document.getElementById('sideStatus');
+const banner = document.getElementById('banner');
+const bottomBtn = document.getElementById('bottom');
+const seenDialog = new Set([...thread.querySelectorAll('[data-seq]')].map(e => e.dataset.seq));
+const traceByTurn = {};
+for(const t of __TRACE_ITEMS__){const k=String(t.turn_id||'');if(k)(traceByTurn[k]=traceByTurn[k]||[]).push(t);}
+let lastDayDialog = [...thread.querySelectorAll('.chat-day')].pop()?.textContent || null;
+let eventCount = seenDialog.size;
+let phaseDialog = __LAST_BACKFILLED__;
+let hideSys = false;
+let failBackoff = POLL_MS;
+const ORIGIN = {
+  human_input:'输入框', human_directive:'绝对方向', manager_reply:'Manager 回复',
+  manager_online_reply:'Manager 回复', manager_queue_notice:'排队通知',
+  manager_note:'Manager 判断', system_audit:'系统审计'
+};
+const LABEL = {
+  last_skip_reason:'跳过原因', codex_running:'Codex 进程', codex_model_working:'模型工作中',
+  paused_now:'已暂停', total_cycles:'周期数', total_advances:'推进数',
+  pending_human_reviews:'待裁决', pending_questions:'待协商', last_cycle_at:'最近周期',
+  node:'节点', branch:'枝', rollback_point:'回滚点', key_node_count:'关键节点',
+  active_branch_count:'活跃枝', presence:'在线状态', pending_reviews:'待裁决',
+  pending_messages:'队列', action:'动作', autonomy:'自治级别', level:'授权级别'
+};
+const SKIP = {
+  codex_model_working:'Codex 模型工作中', codex_model_working_before_dispatch:'派发前发现模型工作',
+  codex_running:'Codex 进程在（旧口径）', paused_codex_network_error:'网络错误暂停中',
+  human_pause:'人工暂停中', await_human:'等待人类裁决', no_new_summary:'无新摘要',
+  guard_redline:'护栏红线降级', initialized:'已建立基线', hold:'暂不推进', a3_redline:'A3 红线硬拦'
+};
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function badge(txt,tone){return '<span class="badge '+(tone||'')+'">'+esc(txt)+'</span>';}
+function fmtVal(k,v){
+  if(typeof v==='boolean')return v?'是':'否';
+  if(k==='last_skip_reason')return SKIP[String(v)]||String(v);
+  if(k==='presence')return String(v)==='online'?'在线':'离线';
+  return String(v).slice(0,80);
+}
+function kindOf(x){
+  const role=x.role||'system', text=String(x.text||'');
+  if(role==='human')return text.startsWith('/override')?['方向指令','accent']:(text.startsWith('/')?['命令','accent']:['留言','accent']);
+  if(role==='manager'){
+    const o=String(x.origin||'');
+    if(o==='manager_queue_notice')return ['排队','warn'];
+    if(o==='manager_online_reply')return ['回复','manager'];
+    if(text.includes('决策')||text.includes('开枝')||text.includes('冻结'))return ['决策','manager'];
+    if(text.includes('裁决')||text.includes('等待')||text.includes('分歧'))return ['待协商','warn'];
+    if(text.includes('hold')||text.includes('暂不推进'))return ['暂缓',''];
+    return ['回执','manager'];
+  }
+  if(text.includes('网络错误')||text.includes('暂停'))return ['网络暂停','warn'];
+  if(text.includes('模型在工作')||text.includes('跳过'))return ['跳过','warn'];
+  return ['系统',''];
+}
+function structured(txt){
+  const s=String(txt||'').trim();
+  if(!(s.startsWith('{')||s.startsWith('[')))return '';
+  let o;try{o=JSON.parse(s);}catch(e){return '';}
+  if(!o||typeof o!=='object'||Array.isArray(o))return '';
+  const parts=Object.keys(o).filter(k=>LABEL[k]).map(k=>{
+    let tone='';
+    if(k==='last_skip_reason'&&o[k]&&o[k]!=='hold')tone=' warn';
+    else if(['node','branch','rollback_point','presence'].includes(k))tone=' ok';
+    return '<span class="badge'+tone+'">'+esc(LABEL[k])+' <b>'+esc(fmtVal(k,o[k]))+'</b></span>';
+  });
+  if(!parts.length)return '';
+  return '<div class="chat-kv">'+parts.join('')+'</div><details class="chat-detail"><summary>原始 JSON</summary><pre class="code-block">'+esc(JSON.stringify(o,null,2).slice(0,2500))+'</pre></details>';
+}
+function sideCell(k,v,tone){return '<div class="side-cell"><div class="k">'+esc(k)+'</div><div class="v '+(tone||'')+'">'+esc(v)+'</div></div>';}
+function renderStatus(s){
+  const pending=(s.pending_reviews||0)+(s.pending_questions||0);
+  const codex=s.codex_model_working?'Codex 模型工作中':'Codex 空闲（'+(s.codex_resident||0)+' 常驻）';
+  statusEl.innerHTML=[
+    badge('节点 '+esc(s.node||'-')),
+    badge('枝 '+(s.branch||'主干')),
+    badge('人 '+(s.presence==='offline'?'离线':'在线'), s.presence==='offline'?'warn':'ok'),
+    badge('待裁决 '+pending, pending>0?'warn':'ok'),
+    badge('队列 '+(s.pending_messages||0)),
+    badge('周期 '+(s.total_cycles||0)+' / 推进 '+(s.total_advances||0)),
+    badge('状态 '+esc(s.last_skip_label||'-'), (s.paused_until||pending>0)?'warn':''),
+    badge(codex, s.codex_model_working?'warn':'ok')
+  ].join('');
+  sideEl.innerHTML=[
+    sideCell('当前节点', s.node||'-', 'ok'),
+    sideCell('当前枝', s.branch||'主干'),
+    sideCell('回滚点', s.rollback_point||'-'),
+    sideCell('在线状态', s.presence==='offline'?'离线':'在线', s.presence==='offline'?'warn':'ok'),
+    sideCell('Codex', codex, s.codex_model_working?'warn':'ok'),
+    sideCell('最近状态', s.last_skip_label||'-', pending>0?'warn':'')
+  ].join('');
+  banner.innerHTML=pending>0
+    ? '<div class="callout warn"><div><strong>有 '+pending+' 项待裁决</strong> · 离线自主枝或关键节点方向分歧。用 /confirm &lt;review_id&gt; 或 /rollback &lt;node_id&gt; 裁决。</div></div>'
+    : '';
+}
+function dayDiv(container,day,state){
+  if(!day)return;
+  const key='lastDay'+state;
+  if(day!==window[key]){const dv=document.createElement('div');dv.className='chat-day';dv.textContent=day;container.appendChild(dv);window[key]=day;}
+}
+function originKey(x){
+  const o=String(x.origin||x.kind||'');
+  return o.startsWith('audit_')?'system_audit':o;
+}
+function originChips(x){
+  const o=originKey(x);
+  let label=ORIGIN[o]||(x.role==='manager'?'Manager':'系统');
+  const ref=(o==='manager_reply'?x.reply_to:x.inbox_seq);
+  if(ref!=null&&ref!=='')label+=' · '+(o==='manager_reply'?'回复':'队列')+' #'+ref;
+  const tone=x.role==='human'?' accent':(x.role==='manager'?' manager':'');
+  let s='<span class="origin-chip'+tone+'">'+esc(label)+'</span>';
+  if(x.backfilled)s+='<span class="origin-chip muted">回填</span>';
+  return s;
+}
+function phaseSep(container,x,state){
+  const cur=!!x.backfilled,prev=window['phase'+state];
+  if(prev!==null&&prev!==cur){
+    const dv=document.createElement('div');dv.className='chat-sep';
+    dv.textContent=cur?'历史回填段 · 队列编号已归入来源标签':'实时会话段';
+    container.appendChild(dv);
+  }
+  window['phase'+state]=cur;
+}
+function visibleEventCount(){
+  return thread.querySelectorAll('.chat-msg'+(hideSys?':not([data-origin="system_audit"])':'')).length;
+}
+function renderSteps(rows){
+  if(!rows||!rows.length)return '';
+  const items=rows.slice().sort((a,b)=>Number(a.seq||0)-Number(b.seq||0));
+  return '<details class="trace-box"><summary>执行步骤 · '+items.length+' 步</summary><div class="trace-list">'+
+    items.map(r=>'<div class="trace-row"><span class="trace-dot '+(r.ok===false?'fail':'ok')+'"></span>'+
+      '<span class="mono">'+esc(r.action||'')+'</span><span>'+esc(r.summary||'')+'</span>'+
+      '<span class="trace-ts mono">'+esc(String(r.ts||'').slice(11,19))+'</span></div>').join('')+'</div></details>';
+}
+function queueActions(seq){
+  const s=esc(seq);
+  return '<div class="queue-actions" data-seq="'+s+'"><span class="mono muted">队列 #'+s+'</span>'+
+    '<button type="button" class="btn sm" data-pin="'+s+'">置顶</button>'+
+    '<button type="button" class="btn sm primary" data-force="'+s+'">强制递交会话</button></div>';
+}
+function renderQueue(q){
+  const items=(q&&q.queued_busy)||[];
+  document.getElementById('queueCount').textContent=items.length;
+  queuePanel.innerHTML=items.length
+    ? items.map(m=>'<div class="queue-item"><div><span class="mono">#'+esc(m.seq)+'</span> '+esc(String(m.text||'').slice(0,120))+'</div>'+queueActions(m.seq)+'</div>').join('')
+    : '<div class="queue-empty">暂无排队消息</div>';
+}
+function applyTrace(rows){
+  for(const t of (rows||[])){const k=String(t.turn_id||'');if(k)(traceByTurn[k]=traceByTurn[k]||[]).push(t);}
+  for(const [tid,items] of Object.entries(traceByTurn)){
+    const msgs=[...thread.querySelectorAll('.chat-msg[data-turn="'+CSS.escape(tid)+'"]')];
+    const target=msgs.pop();if(!target)continue;
+    const slot=target.parentElement.querySelector('.trace-slot');
+    if(slot){const act=slot.querySelector('.queue-actions');slot.innerHTML=renderSteps(items)+(act?act.outerHTML:'');}
+  }
+}
+function appendMsg(x){
+  const seq=String(x.seq==null?'':x.seq);
+  if(seenDialog.has(seq))return;
+  seenDialog.add(seq);
+  const role=x.role||'system',origin=originKey(x),tid=String(x.turn_id||'');
+  const day=String(x.ts||'').slice(0,10);
+  dayDiv(thread,day,'Dialog');
+  phaseSep(thread,x,'Dialog');
+  let html='';
+  if(role==='human'){
+    const text=String(x.text||''),[tag]=kindOf(x);
+    html='<div class="human-bubble-row" data-seq="'+seq+'" data-turn="'+esc(tid)+'" data-origin="'+esc(origin)+'">'+
+      '<div class="human-meta"><span class="badge accent">'+esc(tag)+'</span>'+originChips(x)+
+      '<span>'+esc(String(x.ts||'').slice(5,19).replace('T',' '))+'</span><span class="mono">#'+seq+'</span></div>'+
+      '<div class="human-bubble'+(text.startsWith('/override')?' directive':'')+'">'+esc(text)+'</div></div>';
+  }else{
+    const label=role==='manager'?'Manager':'系统',glyph=role==='manager'?'M':'!';
+    const [tag,tone]=kindOf(x),sHtml=structured(x.text);
+    const tHtml=sHtml?'':'<div class="chat-card">'+esc(x.text||'')+'</div>';
+    let extra='';
+    if(x.detail&&typeof x.detail==='object'){
+      try{extra+='<details class="chat-detail"><summary>详情</summary><pre class="code-block">'+esc(JSON.stringify(x.detail,null,2).slice(0,2500))+'</pre></details>';}catch(e){}
+    }
+    html='<div class="chat-msg '+role+'" data-seq="'+seq+'" data-turn="'+esc(tid)+'" data-origin="'+esc(origin)+'">'+
+      '<div class="chat-avatar">'+glyph+'</div><div class="chat-content"><div class="chat-meta">'+
+      '<span class="chat-role">'+label+'</span>'+badge(tag,tone)+originChips(x)+'<span>'+esc(String(x.ts||'').slice(5,19).replace('T',' '))+'</span>'+
+      '<span class="mono">#'+seq+'</span></div>'+sHtml+tHtml+extra+'</div></div>';
+  }
+  const wrap=document.createElement('div');wrap.className='dialog-item';
+  wrap.innerHTML=html+'<div class="trace-slot">'+(tid?renderSteps(traceByTurn[tid]||[]):'')+
+    (origin==='manager_queue_notice'?queueActions(x.inbox_seq):'')+'</div>';
+  thread.appendChild(wrap);
+  if(!(hideSys&&origin==='system_audit')){eventCount++;document.getElementById('eventCount').textContent=eventCount;}
+  const atBottom=thread.scrollHeight-thread.scrollTop-thread.clientHeight<100;
+  if(atBottom)thread.scrollTop=thread.scrollHeight;else bottomBtn.style.display='block';
+}
+async function poll(){
+  if(document.hidden)return;
+  try{
+    const r=await fetch('/api/conversation?offset='+offset+'&trace_offset='+traceOffset,{headers:{'X-Token':TOKEN}});
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    const j=await r.json();
+    for(const x of (j.items||[]))appendMsg(x);
+    applyTrace(j.trace||[]);
+    if(typeof j.offset==='number')offset=j.offset;
+    if(typeof j.trace_offset==='number')traceOffset=j.trace_offset;
+    if(j.queue)queueState=j.queue;
+    if(j.status)status=j.status;
+    renderStatus(status);
+    renderQueue(queueState);
+    failBackoff=POLL_MS;
+  }catch(e){failBackoff=Math.min(8000,POLL_MS*2);}
+}
+document.getElementById('hideSys').addEventListener('change',e=>{
+  hideSys=e.target.checked;
+  thread.classList.toggle('hide-sys',hideSys);
+  eventCount=visibleEventCount();document.getElementById('eventCount').textContent=eventCount;
+});
+document.getElementById('eventCount').textContent=eventCount;
+renderStatus(status);renderQueue(queueState);
+thread.scrollTop=thread.scrollHeight;
+document.addEventListener('click',async e=>{
+  const pin=e.target.closest('[data-pin]'),force=e.target.closest('[data-force]');
+  if(!pin&&!force)return;
+  const seq=pin?pin.dataset.pin:force.dataset.force;
+  const url=pin?'/api/pin':'/api/force';
+  const body=new URLSearchParams({token:TOKEN,seq:seq});
+  try{
+    const r=await fetch(url,{method:'POST',body:body});const j=await r.json();
+    if(!j.ok){banner.innerHTML='<div class="callout warn"><div>操作失败：'+esc(j.error||'unknown')+'</div></div>';return;}
+    document.querySelectorAll('.queue-actions[data-seq="'+seq+'"]').forEach(el=>{
+      el.innerHTML='<span class="mono">'+(pin?'已置顶，等 Codex 空闲后优先递交':'已强制递交，正在顶入会话')+'</span>';
+    });
+    poll();
+  }catch(err){banner.innerHTML='<div class="callout warn"><div>操作异常：'+esc(String(err))+'</div></div>';}
+});
+setInterval(poll,POLL_MS);poll();
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll();});
+thread.addEventListener('scroll',()=>{if(thread.scrollHeight-thread.scrollTop-thread.clientHeight<40)bottomBtn.style.display='none';});
+bottomBtn.addEventListener('click',()=>{thread.scrollTop=thread.scrollHeight;bottomBtn.style.display='none';});
+async function sendText(text,overrides){
+  const body=new URLSearchParams({token:TOKEN,text:text,overrides:overrides||''});
+  try{const r=await fetch('/api/input',{method:'POST',body:body});const j=await r.json();
+    if(!j.ok)banner.innerHTML='<div class="callout warn"><div>入队失败：'+esc(j.error||'unknown')+'</div></div>';
+  }catch(err){banner.innerHTML='<div class="callout warn"><div>入队异常：'+esc(String(err))+'</div></div>';}
+  poll();
+}
+document.querySelectorAll('.quick-cmds .chip').forEach(b=>b.addEventListener('click',()=>sendText(b.dataset.cmd,'')));
+document.getElementById('f').addEventListener('submit',async e=>{
+  e.preventDefault();
+  const t=document.getElementById('text'),ov=document.getElementById('overrides');
+  const text=t.value.trim();if(!text)return;
+  await sendText(text,ov.value);
+  t.value='';ov.value='';t.focus();
+});
+</script></body></html>"""
+    return (template
+            .replace("__CSS__", _design_css())
+            .replace("__THREAD__", thread_html)
+            .replace("__TOKEN__", json.dumps(token))
+            .replace("__POLL_MS__", str(int(poll_ms)))
+            .replace("__OFFSET__", str(int(initial_offset or 0)))
+            .replace("__TRACE_OFFSET__", str(int(trace_offset or 0)))
+            .replace("__TRACE_ITEMS__", trace_json)
+            .replace("__QUEUE__", queue_json)
+            .replace("__LAST_BACKFILLED__", "null" if last_backfilled is None else ("true" if last_backfilled else "false"))
+            .replace("__STATUS__", status_json))
+
+
+def make_handler(queue, token, wake_cmd=None, poll_ms=1500):
+    convo = ConversationLog(queue.store)
+    trace = ActionTrace(queue.store)
+    cached_css = _design_css()
+
+    class Handler(BaseHTTPRequestHandler):
+        def _auth(self, form):
+            return (self.headers.get("X-Token") or form.get("token", [""])[0]) == token
+
+        def _send(self, code, body, ctype="text/plain; charset=utf-8"):
+            data = body.encode("utf-8") if isinstance(body, str) else json.dumps(body, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _form(self):
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
+            return parse_qs(raw)
+
+        def _wake(self, force_seq=None):
+            if not wake_cmd:
+                return {"woke": False}
+            try:
+                if wake_cmd == "default":
+                    cmd = [sys.executable, str(BASE / "cli.py"), "--drain-inbox"]
+                    if force_seq is not None:
+                        cmd += ["--force-seq", str(int(force_seq))]
+                else:
+                    cmd = list(wake_cmd)
+                log = open(BASE / "drain.out", "a", encoding="utf-8")
+                subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                 start_new_session=True, cwd=str(BASE))
+                log.close()
+                return {"woke": True}
+            except Exception as e:
+                return {"woke": False, "error": redact(str(e))[:200]}
+
+        def _static_dashboard(self, path):
+            """只读直出 Manager 渲染的静态站点文件（I15：本服务不绘制看板）。"""
+            allowed = {"dashboard.html", "dashboard/index.html", "dashboard/tree.html",
+                       "dashboard/plans.html", "dashboard/activity.html",
+                       "dashboard/assets/style.css", "dashboard/assets/app.js"}
+            if path in ("/dashboard", "/dashboard/"):
+                rel = "dashboard.html"
+            elif path.startswith("/dashboard/"):
+                rel = "dashboard/" + path[len("/dashboard/"):]
+            elif path == "/dashboard.html":
+                rel = "dashboard.html"
+            else:
+                return None
+            if rel not in allowed:
+                return None
+            root = queue.store.root.resolve()
+            p = (root / rel).resolve()
+            if root not in p.parents and p != root:
+                return None
+            if not p.exists():
+                return None
+            ctype = "text/css; charset=utf-8" if rel.endswith(".css") else (
+                "application/javascript; charset=utf-8" if rel.endswith(".js") else "text/html; charset=utf-8")
+            return self._send(200, p.read_text(encoding="utf-8"), ctype)
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            q = parse_qs(u.query)
+            if u.path in ("/", "/index.html"):
+                snap = convo.read_since_offset(limit=120)
+                tsnap = trace.read_since_offset(limit=300)
+                return self._send(200, render_input_page(
+                    token, poll_ms,
+                    initial_items=snap["items"], initial_offset=snap["offset"],
+                    initial_trace=tsnap["items"], trace_offset=tsnap["offset"],
+                    queue_state=queue_snapshot(queue),
+                    status=lightweight_status(queue)),
+                    "text/html; charset=utf-8")
+            if u.path.startswith("/dashboard"):
+                res = self._static_dashboard(u.path)
+                if res is not None:
+                    return res
+                return self._send(404, "看板尚未生成", "text/plain; charset=utf-8")
+            if u.path == "/api/status":
+                if (self.headers.get("X-Token") or q.get("token", [""])[0]) != token:
+                    return self._send(401, {"ok": False, "error": "unauthorized"}, "application/json")
+                return self._send(200, {"ok": True, "status": lightweight_status(queue),
+                                        "queue": queue.stats()}, "application/json")
+            if u.path == "/api/conversation":
+                if (self.headers.get("X-Token") or q.get("token", [""])[0]) != token:
+                    return self._send(401, {"ok": False, "error": "unauthorized"}, "application/json")
+                off = int(q.get("offset", ["0"])[0] or 0)
+                limit = min(500, max(1, int(q.get("limit", ["300"])[0] or 300)))
+                snap = convo.read_since_offset(off, limit=limit)
+                t_off = int(q.get("trace_offset", ["0"])[0] or 0)
+                tsnap = trace.read_since_offset(t_off, limit=200)
+                return self._send(200, {"ok": True, "items": snap["items"], "offset": snap["offset"],
+                                        "has_more": snap["has_more"],
+                                        "trace": tsnap["items"], "trace_offset": tsnap["offset"],
+                                        "queue": queue_snapshot(queue),
+                                        "status": lightweight_status(queue)}, "application/json")
+            if u.path == "/api/replies":
+                if (self.headers.get("X-Token") or q.get("token", [""])[0]) != token:
+                    return self._send(401, {"ok": False, "error": "unauthorized"}, "application/json")
+                since = int(q.get("since", ["0"])[0] or 0)
+                reps = queue.replies_since(since)
+                return self._send(200, {"ok": True, "replies": reps,
+                                        "stats": queue.stats()}, "application/json")
+            return self._send(404, {"ok": False, "error": "not_found"}, "application/json")
+
+        def do_POST(self):
+            form = self._form()
+            if not self._auth(form):
+                return self._send(401, {"ok": False, "error": "unauthorized"}, "application/json")
+            if urlparse(self.path).path == "/api/input":
+                text = (form.get("text") or [""])[0]
+                ov = [x.strip() for x in (form.get("overrides") or [""])[0].split(",") if x.strip()]
+                res = queue.enqueue(text, kind="input", overrides=ov)
+                if not res.get("ok"):
+                    return self._send(400, res, "application/json")
+                wake = self._wake()
+                return self._send(202, {"ok": True, "seq": res["record"]["seq"], "wake": wake}, "application/json")
+            path = urlparse(self.path).path
+            if path == "/api/pin":
+                seq = int((form.get("seq") or ["0"])[0] or 0)
+                res = queue.pin(seq)
+                if not res.get("ok"):
+                    return self._send(400, res, "application/json")
+                wake = self._wake() if not queue_snapshot(queue)["codex_model_working"] else {"woke": False, "reason": "codex_busy"}
+                return self._send(200, {"ok": True, "seq": seq, "wake": wake}, "application/json")
+            if path == "/api/force":
+                seq = int((form.get("seq") or ["0"])[0] or 0)
+                res = queue.force_dispatch(seq)
+                if not res.get("ok"):
+                    return self._send(400, res, "application/json")
+                wake = self._wake(force_seq=seq)
+                return self._send(200, {"ok": True, "seq": seq, "force": True,
+                                        "ds_context_release": True, "wake": wake}, "application/json")
+            return self._send(404, {"ok": False, "error": "not_found"}, "application/json")
+
+        def log_message(self, fmt, *args):
+            pass
+
+    return Handler
+
+
+def start_input_server(base=None, host="127.0.0.1", port=8792, wake_cmd="default", poll_ms=1500):
+    base = Path(base or BASE).resolve()
+    store = Store(base, verbose=False)
+    queue = MessageQueue(store)
+    token = get_token()
+    srv = HTTPServer((host, port), make_handler(queue, token, wake_cmd=wake_cmd, poll_ms=poll_ms))
+    PID_PATH.write_text(str(os.getpid()) + "\n", encoding="utf-8")
+    print(f"ManagerAgent 在线输入框: http://{host}:{port}/  token={token}  (会话时间线+按输入唤醒)", flush=True)
+    return srv
+
+
+def main():
+    cfg = json.loads((BASE / "config.json").read_text(encoding="utf-8")) if (BASE / "config.json").exists() else {}
+    ib = cfg.get("input_box", {}) or {}
+    hc = cfg.get("human_channel", {}) or {}
+    host = ib.get("host", hc.get("ui_host", "127.0.0.1"))
+    port = int(ib.get("port", hc.get("ui_port", 8792)))
+    poll_ms = int(float(ib.get("poll_seconds", 1.5)) * 1000)
+    srv = start_input_server(host=host, port=port, poll_ms=poll_ms)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+        if PID_PATH.exists():
+            PID_PATH.unlink()
+
+
+if __name__ == "__main__":
+    main()

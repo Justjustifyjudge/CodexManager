@@ -1,0 +1,50 @@
+# Credentials and local configuration
+config.json
+ui_token.txt
+*.key
+.env
+.env.*
+
+# Runtime state (never commit)
+inbox/
+context/
+direction_tree/
+plans/
+dashboard/
+dashboard.html
+dashboard.json
+conversation.jsonl
+conversation.lock
+action_trace.jsonl
+action_trace.lock
+human_dialog.jsonl
+human_presence.json
+pending_questions.json
+audit.jsonl
+instructions.jsonl
+progress_ledger.jsonl
+rollback_log.jsonl
+init_last_raw.txt
+innovation_space.json
+state.json
+manager.lock
+manager.pid
+inbox.lock
+input_server.pid
+*.out
+*.log
+*.bak*
+
+# Python / caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Local workspace and editor files
+workspace/
+.codex/
+.vscode/
+.idea/
+.DS_Store

@@ -1,0 +1,112 @@
+{
+  "project": "DemoProject",
+  "ds1214": {
+    "url": "<YOUR_LLM_API_URL>",
+    "api_key": "<YOUR_API_KEY>",
+    "model": "<YOUR_MODEL_ID>",
+    "reasoning_effort": "medium",
+    "max_tokens": 4096,
+    "temperature": 0.2,
+    "timeout_seconds": 90,
+    "max_retries": 3
+  },
+  "interval_hours": 3,
+  "proxy": "auto",
+  "direction_tree": {
+    "repo_root": "./workspace",
+    "doc_root": "./workspace/paper",
+    "key_node_criteria": ["阶段转换", "核心假设证伪", "评测口径重构", "叙事重定位", "跨项目重大取舍"],
+    "require_mutually_exclusive_narrative": true,
+    "max_active_branches": 2,
+    "max_key_nodes_per_project": 12,
+    "freeze_parent_before_branch": true,
+    "verify_rollback_before_switch": true,
+    "offline_branch_requires_pending_review": true,
+    "rollback_executes_git_reset": false
+  },
+  "execution_profile": {
+    "cwd": "./workspace",
+    "python_env": "<your-python-env>",
+    "sandbox": "danger-full-access",
+    "session_strategy": "resume_or_new",
+    "timeout_seconds": 3600,
+    "frequent_switch_disabled": true,
+    "resource_redline": {
+      "min_free_gpu_mem_gb": 8,
+      "max_gpu_util_pct": 80,
+      "min_free_disk_gb": 50,
+      "reserve_ratio": 0.2
+    },
+    "non_disruptive": true
+  },
+  "autonomy": {
+    "a0_max_minutes": 60,
+    "a0_min_confidence": 0.7,
+    "a1_report_only": true,
+    "a2_on_key_node_alternatives": true,
+    "human_reply_timeout_minutes": 180,
+    "offline_provisional_autonomy": true,
+    "a3_redlines": ["删除", "rm -rf", "发布", "kill", "修改约束", "更换 api_key", "越出 project_roots"]
+  },
+  "codex": {
+    "bin": "codex",
+    "sessions_dir": "./.codex/sessions",
+    "cwd": "./workspace",
+    "exec_mode": "resume_or_new",
+    "session_id": null,
+    "max_resume_session_bytes": 8388608,
+    "sandbox": "danger-full-access",
+    "timeout_seconds": 3600,
+    "max_prompt_context_chars": 3000
+  },
+  "codex_activity": {
+    "active_window_sec": 180,
+    "max_scan_age_sec": 21600,
+    "max_scan_files": 40
+  },
+  "context": {
+    "disk_max_chars": 1048576,
+    "api_budget_chars": 32000,
+    "api_budget_min_chars": 12000,
+    "compact_every_advances": 10,
+    "max_turns": 10000,
+    "max_chars": 1048576,
+    "max_summary_chars": 12000
+  },
+  "network_error": {
+    "enabled": true,
+    "pause_until_next_node": true
+  },
+  "tools": {
+    "project_roots": ["./workspace"],
+    "doc_aliases": {},
+    "max_calls_per_cycle": 4,
+    "max_total_chars": 24000,
+    "timeout_seconds": 5
+  },
+  "plans": {
+    "registry_path": "plans/registry.json",
+    "allow_multiple_active": true,
+    "primary_owner": "human",
+    "conflict_check": true,
+    "cross_branch_conflict_check": true
+  },
+  "human_channel": {
+    "enabled": true,
+    "ui_host": "127.0.0.1",
+    "ui_port": 8792,
+    "report_every_cycle": true
+  },
+  "input_box": {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "port": 8792,
+    "poll_seconds": 1.5
+  },
+  "dashboard": {
+    "enabled": true,
+    "derived_path": "dashboard.json",
+    "view": "direction_tree",
+    "metric": "acceptance_criteria_verified"
+  }
+}
