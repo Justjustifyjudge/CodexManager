@@ -35,6 +35,10 @@
 
 ![ManagerAgent 英文界面](docs/ui-preview-en.png)
 
+方向树看板（展开节点可看它的步骤、对话和派发）：
+
+![ManagerAgent 方向树看板](docs/ui-tree.png)
+
 ## 配置和启动
 
 需要 Python 3.10+、[Codex CLI](https://github.com/openai/codex)，以及一个兼容 OpenAI 格式的模型接口。

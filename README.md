@@ -35,6 +35,10 @@ Chinese UI:
 
 ![ManagerAgent Chinese UI](docs/ui-preview.png)
 
+Direction tree dashboard (open any node to see its steps, chat, and Codex tasks):
+
+![ManagerAgent direction tree dashboard](docs/ui-tree.png)
+
 ## Setup and start
 
 You need Python 3.10+, the [Codex CLI](https://github.com/openai/codex), and a chat API in OpenAI format.
