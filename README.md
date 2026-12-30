@@ -1,6 +1,10 @@
 # CodexManager
 
+[简体中文](README.zh-CN.md) · English
+
 Human-governed Codex supervisor: direction tree, immutable snapshots, visible agent actions.
+
+![ManagerAgent chat UI](docs/ui-preview.png)
 
 A lightweight, self-hosted supervision layer for long-running Codex sessions. The human holds absolute direction authority, a configured judge LLM exercises delegated judgment inside explicit autonomy boundaries, and Manager orchestrates a versioned direction environment tree while making every action visible in a low-resource chat UI and static dashboards.
 

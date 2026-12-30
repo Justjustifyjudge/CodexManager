@@ -381,7 +381,7 @@ body.chat-page .nav a.active{background:var(--accent-soft);color:var(--accent);f
 .pane-toggle{display:flex;align-items:center;gap:5px;font-size:11px;color:var(--muted);cursor:pointer;white-space:nowrap}
 .pane-toggle input{margin:0}
 .trace-slot{margin:0 0 10px 38px}
-.trace-box{border:0.5px solid var(--border);border-radius:var(--border-radius-md);background:var(--muted);padding:5px 9px;font-size:11px;color:var(--muted)}
+.trace-box{border:0.5px solid var(--border);border-radius:var(--radius-sm,8px);background:var(--surface-3);padding:5px 9px;font-size:11px;color:var(--text-2)}
 .trace-box summary{cursor:pointer;color:var(--text-2);font-weight:500}
 .trace-list{margin-top:6px;display:flex;flex-direction:column;gap:4px}
 .trace-row{display:flex;align-items:baseline;gap:7px;line-height:1.45;color:var(--text-2)}
