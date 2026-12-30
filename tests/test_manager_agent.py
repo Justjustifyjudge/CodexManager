@@ -23,7 +23,7 @@ from http.server import HTTPServer
 
 
 ALTS = [
-    {"branch_id": "b_a_alpha", "direction_statement": "方案 A 叙事",
+    {"branch_id": "b_a_alpha", "direction_statement": "方向方案一",
      "direction_layer": "narrative", "mutually_exclusive": True,
      "acceptance_criteria": ["统一评测口径", "完成方案 A 验收"], "score": 0.82},
     {"branch_id": "b_b_beta", "direction_statement": "方案 B 叙事",
@@ -419,7 +419,7 @@ class TestInputServer(TestBase):
             conn.request("GET", "/")
             page = conn.getresponse().read().decode("utf-8")
             self.assertIn("ManagerAgent 人机对话", page)
-            self.assertIn('href="/dashboard"', page)
+            self.assertIn('href="/dashboard?lang=zh"', page)
             # v10 主对话流 + 侧栏治理与排队；输入条为 flex 独立行，不覆盖会话
             self.assertIn('class="chat-page"', page)
             self.assertIn('id="thread"', page)
@@ -903,6 +903,62 @@ class TestTreeAlignmentAndView(TestBase):
         self.assertIn("方向陈述4", page)
         idx = (Path(out["site_dir"]) / "index.html").read_text(encoding="utf-8")
         self.assertIn("当前方向陈述：方向陈述4", idx)
+
+
+class TestI18N(TestBase):
+    """v13：中英双语前端与排队提示。"""
+
+    def test_chat_page_english_and_switch(self):
+        from input_server import render_input_page, _queue_actions_html, _steps_html
+        en = render_input_page("tok", lang="en")
+        self.assertIn('<html lang="en">', en)
+        self.assertIn("Conversation with Manager", en)
+        self.assertIn("Hide system audits", en)
+        self.assertIn("Force submit", en)
+        self.assertIn('href="/?lang=zh"', en)
+        self.assertIn('href="/?lang=en"', en)
+        self.assertNotIn("与 Manager 对话", en)
+        self.assertNotIn("__T_", en)
+        zh = render_input_page("tok", lang="zh")
+        self.assertIn('<html lang="zh">', zh)
+        self.assertIn("与 Manager 对话", zh)
+        self.assertIn("强制递交会话", zh)
+        self.assertNotIn("__T_", zh)
+        self.assertIn("Pin", _queue_actions_html(3, "en"))
+        self.assertIn("置顶", _queue_actions_html(3, "zh"))
+        self.assertIn("Execution steps · 2", _steps_html([{"seq": 1}, {"seq": 2}], "en"))
+        self.assertIn("执行步骤 · 2 步", _steps_html([{"seq": 1}, {"seq": 2}], "zh"))
+
+    def test_busy_queue_notice_english(self):
+        self.codex_busy_flag = True
+        rec = self.k.inbox.enqueue("Please update the direction tree", lang="en")["record"]
+        self.assertEqual(rec["lang"], "en")
+        self.k.drain_inbox()
+        tail = self.k.convo.all()[-1]
+        self.assertEqual(tail["origin"], "manager_queue_notice")
+        self.assertIn("Codex is responding", tail["text"])
+        self.assertIn("queued", tail["text"])
+        self.assertIn("no judge context", tail["text"])
+        self.assertNotIn("排队准备递交", tail["text"])
+
+    def test_api_status_and_page_language(self):
+        from input_server import make_handler
+        srv = HTTPServer(("127.0.0.1", 0), make_handler(self.k.inbox, "tok", wake_cmd=None))
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            port = srv.server_address[1]
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/?lang=en")
+            page = conn.getresponse().read().decode("utf-8")
+            self.assertIn('<html lang="en">', page)
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("POST", "/api/input", body="token=tok&text=hello&lang=en",
+                         headers={"Content-Type": "application/x-www-form-urlencoded"})
+            self.assertEqual(json.loads(conn.getresponse().read().decode("utf-8"))["ok"], True)
+            self.assertEqual(self.k.inbox.messages()[-1]["lang"], "en")
+        finally:
+            srv.shutdown()
 
 
 if __name__ == "__main__":

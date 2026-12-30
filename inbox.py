@@ -12,6 +12,7 @@ import json
 import time
 from pathlib import Path
 
+from i18n import lang_of
 from store import clip, now_iso, redact, try_lock
 from conversation import ConversationLog
 
@@ -55,7 +56,7 @@ class MessageQueue:
         msgs = self.messages()
         return max([int(m.get("seq", 0)) for m in msgs] or [0]) + 1
 
-    def enqueue(self, text, kind="message", overrides=None, force=False, priority=0):
+    def enqueue(self, text, kind="message", overrides=None, force=False, priority=0, lang="zh"):
         text = clip(str(text or "").strip(), 4000)
         if not text:
             return {"ok": False, "error": "empty_text"}
@@ -67,6 +68,7 @@ class MessageQueue:
                 "kind": kind, "overrides": overrides or [], "state": "pending",
                 "queue_state": "pending", "force": bool(force),
                 "priority": int(priority), "turn_id": turn_id,
+                "lang": lang_of(lang),
             }
             self.store.append_jsonl(self.messages_path, rec)
             self.convo.append("human", "human_input", rec["text"],

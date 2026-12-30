@@ -4,7 +4,7 @@
 
 Human-governed Codex supervisor: direction tree, immutable snapshots, visible agent actions.
 
-![ManagerAgent chat UI](docs/ui-preview.png)
+![ManagerAgent chat UI (English)](docs/ui-preview-en.png)
 
 A lightweight, self-hosted supervision layer for long-running Codex sessions. The human holds absolute direction authority, a configured judge LLM exercises delegated judgment inside explicit autonomy boundaries, and Manager orchestrates a versioned direction environment tree while making every action visible in a low-resource chat UI and static dashboards.
 
@@ -15,7 +15,7 @@ A lightweight, self-hosted supervision layer for long-running Codex sessions. Th
 - **Online judge chain** — natural-language instructions are judged immediately with a structured JSON decision plus a natural-language reply; every tool call, decision, dispatch, and result is recorded in `action_trace.jsonl` and rendered as foldable step cards.
 - **Queue, pin, force submit** — an idle resident Codex CLI never blocks supervision; when the model is genuinely busy, messages queue without writing judge context, with explicit pin / force-submit controls (force submit is a human-authorized exception that dispatches an independent new Codex session without killing existing processes).
 - **`/init` bootstrap** — reads local project docs and git history through whitelisted read-only tools, builds baseline facts and a chained initial direction tree, and aligns `current_node` to the latest established phase.
-- **Low-resource web UI** — single-threaded, token-protected HTTP server bound to `127.0.0.1` on port `8792` by default, byte-offset incremental conversation polling, no SSE or resident dashboard service. Manager renders static multi-view dashboards (`index`, `tree`, `plans`, `activity`), including a true hierarchy view with per-node work details.
+- **Bilingual low-resource web UI** — Chinese/English switch (`?lang=zh|en`) covering the chat interface, status labels, execution steps, queue actions, and manager notices; single-threaded, token-protected HTTP server bound to `127.0.0.1` on port `8792` by default, byte-offset incremental conversation polling, no SSE or resident dashboard service. Manager renders static multi-view dashboards (`index`, `tree`, `plans`, `activity`), including a true hierarchy view with per-node work details.
 - **Context isolation** — four disk layers (H / T / E / L0–L3), 32k compiled view, three-tier compact; writing to the human timeline never writes to the judge LLM context.
 
 ## Quick start

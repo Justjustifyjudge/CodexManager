@@ -26,6 +26,7 @@ sys.path.insert(0, str(BASE))
 from inbox import MessageQueue
 from conversation import ConversationLog
 from action_trace import ActionTrace
+from i18n import dict_of, lang_of, t as tr
 from store import Store, clip, redact
 
 TOKEN_PATH = BASE / "ui_token.txt"
@@ -68,7 +69,7 @@ def get_token():
     return tok
 
 
-def lightweight_status(queue):
+def lightweight_status(queue, lang="zh"):
     """只读若干小 JSON，零内核加载；失败降级为空状态，不影响输入框。"""
     store = queue.store
     try:
@@ -93,7 +94,7 @@ def lightweight_status(queue):
             "pending_questions": pending_q,
             "pending_messages": queue.stats()["pending"],
             "last_skip_reason": st.get("last_skip_reason"),
-            "last_skip_label": SKIP_LABELS.get(st.get("last_skip_reason"), st.get("last_skip_reason") or "-"),
+            "last_skip_label": tr(lang, "skip").get(str(st.get("last_skip_reason") or ""), st.get("last_skip_reason") or "-"),
             "last_cycle_at": st.get("last_cycle_at"),
             "paused_until": st.get("paused_until"),
             "total_cycles": st.get("total_cycles", 0),
@@ -128,82 +129,73 @@ FIELD_LABEL = {
 }
 
 
-def _kind_badge(item):
-    """把 kind / 内容映射成清晰的语义标签。"""
+def _kind_badge(item, lang="zh"):
+    """把 kind / 内容映射成清晰的语义标签（双语）。"""
+    b = tr(lang, "badge")
     role = item.get("role") or "system"
     text = str(item.get("text") or "")
     if role == "human":
-        return ("方向指令" if text.startswith("/override") else
-                ("命令" if text.startswith("/") else "留言")), "accent"
+        return (b["direction_cmd"] if text.startswith("/override") else
+                (b["command"] if text.startswith("/") else b["message"])), "accent"
     if role == "manager":
         origin = str(item.get("origin") or "")
         if origin == "manager_queue_notice":
-            return "排队", "warn"
+            return b["queued"], "warn"
         if origin == "manager_online_reply":
-            return "回复", "manager"
-        if "决策" in text or "开枝" in text or "冻结" in text:
-            return "决策", "manager"
-        if "裁决" in text or "等待" in text or "分歧" in text:
-            return "待协商", "warn"
-        if "hold" in text or "暂不推进" in text:
-            return "暂缓", ""
-        return "回执", "manager"
-    if "网络错误" in text or "暂停" in text:
-        return "网络暂停", "warn"
-    if "模型在工作" in text or "跳过" in text:
-        return "跳过", "warn"
-    return "系统", ""
+            return b["reply"], "manager"
+        if "决策" in text or "开枝" in text or "冻结" in text or "branch" in text.lower() or "freeze" in text.lower():
+            return b["decision"], "manager"
+        if "裁决" in text or "等待" in text or "分歧" in text or "arbitrat" in text.lower():
+            return b["ask"], "warn"
+        if "hold" in text.lower() or "暂不推进" in text:
+            return b["hold"], ""
+        return b["reply"], "manager"
+    if "网络错误" in text or "暂停" in text or "network" in text.lower() or "paused" in text.lower():
+        return b["net_pause"], "warn"
+    if "模型在工作" in text or "跳过" in text or "skip" in text.lower() or "working" in text.lower():
+        return b["skip"], "warn"
+    return b["system"], ""
 
 
-ORIGIN_LABEL = {
-    "human_input": "输入框",
-    "human_directive": "绝对方向",
-    "manager_reply": "Manager 回复",
-    "manager_online_reply": "Manager 回复",
-    "manager_queue_notice": "排队通知",
-    "manager_note": "Manager 判断",
-    "system_audit": "系统审计",
-}
-
-
-def _origin_chips(item):
+def _origin_chips(item, lang="zh"):
     """来源徽章：谁说的 / 来自哪条队列 / 是否历史回填，编号不进正文。"""
+    o = tr(lang, "origin")
     origin = str(item.get("origin") or "")
-    label = ORIGIN_LABEL.get(origin) or ("Manager" if item.get("role") == "manager" else "系统")
-    ref = item.get("reply_to") if origin == "manager_reply" else item.get("inbox_seq")
+    label = o.get(origin) or ("Manager" if item.get("role") == "manager" else tr(lang, "role_system"))
+    ref = item.get("reply_to") if origin in ("manager_reply", "manager_online_reply", "manager_queue_notice") else item.get("inbox_seq")
     if ref not in (None, ""):
-        word = "回复" if origin == "manager_reply" else "队列"
+        word = tr(lang, "badge")["reply"] if origin in ("manager_reply", "manager_online_reply", "manager_queue_notice") else tr(lang, "field")["pending_messages"]
         label += " · %s #%s" % (word, ref)
     tone = " accent" if item.get("role") == "human" else (" manager" if item.get("role") == "manager" else "")
     chips = ['<span class="origin-chip%s">%s</span>' % (tone, html.escape(label))]
     if item.get("backfilled"):
-        chips.append('<span class="origin-chip muted">回填</span>')
+        chips.append('<span class="origin-chip muted">%s</span>' % html.escape(o["backfilled"]))
     return "".join(chips)
 
 
-def _phase_sep(item, prev):
+def _phase_sep(item, prev, lang="zh"):
     """历史回填段与实时会话段之间画分隔条，明确两套编号来源。"""
     if prev is None:
         return ""
     cur = bool(item.get("backfilled"))
     if cur == bool(prev.get("backfilled")):
         return ""
-    label = "历史回填段 · 队列编号已归入来源标签" if cur else "实时会话段"
+    label = tr(lang, "history_phase") if cur else tr(lang, "live_phase")
     return '<div class="chat-sep">' + html.escape(label) + "</div>"
 
 
-def _fmt_value(k, v):
+def _fmt_value(k, v, lang="zh"):
     if isinstance(v, bool):
-        return "是" if v else "否"
+        return tr(lang, "online") if v else tr(lang, "offline")
     if k == "last_skip_reason":
-        return SKIP_LABELS.get(str(v), str(v))
+        return tr(lang, "skip").get(str(v), str(v))
     if k == "presence":
-        return "在线" if str(v) == "online" else "离线"
+        return tr(lang, "online") if str(v) == "online" else tr(lang, "offline")
     return str(v)[:80]
 
 
-def _structured_reply(text):
-    """Manager 回执若为 JSON，转为中文键值条；返回 (摘要 HTML, 折叠原始 JSON)。"""
+def _structured_reply(text, lang="zh"):
+    """Manager 回执若为 JSON，转为双语键值条；返回 (摘要 HTML, 折叠原始 JSON)。"""
     s = str(text or "").strip()
     if not (s.startswith("{") or s.startswith("[")):
         return "", ""
@@ -213,43 +205,46 @@ def _structured_reply(text):
         return "", ""
     if not isinstance(obj, dict):
         return "", ""
+    labels = tr(lang, "field")
     parts = []
     for k, v in obj.items():
-        if k not in FIELD_LABEL:
+        if k not in labels:
             continue
-        val = _fmt_value(k, v)
+        val = _fmt_value(k, v, lang)
         tone = ""
         if k == "last_skip_reason" and v not in (None, "", "hold"):
             tone = " warn"
         elif k in ("node", "branch", "rollback_point", "presence"):
             tone = " ok"
-        parts.append(f'<span class="badge{tone}">{html.escape(FIELD_LABEL[k])} '
+        parts.append(f'<span class="badge{tone}">{html.escape(labels[k])} '
                      f'<b>{html.escape(val)}</b></span>')
     summary = '<div class="chat-kv">' + "".join(parts) + "</div>" if parts else ""
-    raw = '<details class="chat-detail"><summary>原始 JSON</summary><pre class="code-block">' + html.escape(
-        json.dumps(obj, ensure_ascii=False, indent=2)[:2500]) + "</pre></details>"
+    raw = ('<details class="chat-detail"><summary>' + html.escape(tr(lang, "raw_json")) +
+           '</summary><pre class="code-block">' +
+           html.escape(json.dumps(obj, ensure_ascii=False, indent=2)[:2500]) + "</pre></details>")
     return summary, raw
 
 
-def render_event_html(item):
-    """左栏：Manager 判断与系统事件（左对齐卡片）。"""
+def render_event_html(item, lang="zh"):
+    """左栏：Manager 判断与系统事件（左对齐卡片，双语）。"""
     role = item.get("role") or "system"
     if role == "human":
         return ""
-    label = ROLE_LABEL.get(role, "系统")
+    label = {"human": tr(lang, "role_you"), "manager": tr(lang, "role_manager")}.get(role, tr(lang, "role_system"))
     glyph = ROLE_GLYPH.get(role, "!")
     ts = str(item.get("ts") or "")[5:19].replace("T", " ")
     seq = item.get("seq", "")
     text = str(item.get("text") or "")
-    tag, tone = _kind_badge(item)
-    summary, raw_reply = _structured_reply(text)
+    tag, tone = _kind_badge(item, lang)
+    summary, raw_reply = _structured_reply(text, lang)
     visible_text = "" if summary else text
     body_html = summary + (f'<div class="chat-card">{html.escape(visible_text)}</div>' if visible_text else "")
     detail = item.get("detail")
     if isinstance(detail, dict) and detail:
         try:
             raw = html.escape(json.dumps(detail, ensure_ascii=False, indent=2)[:2500])
-            raw_reply += '<details class="chat-detail"><summary>详情</summary><pre class="code-block">' + raw + "</pre></details>"
+            raw_reply += ('<details class="chat-detail"><summary>' + html.escape(tr(lang, "details")) +
+                          '</summary><pre class="code-block">' + raw + "</pre></details>")
         except Exception:
             pass
     return (f'<div class="chat-msg {html.escape(role)}" data-seq="{html.escape(str(seq))}" '
@@ -259,30 +254,30 @@ def render_event_html(item):
             f'<div class="chat-content"><div class="chat-meta">'
             f'<span class="chat-role">{html.escape(label)}</span>'
             f'<span class="badge {html.escape(tone, 20)}">{html.escape(tag)}</span>'
-            f'{_origin_chips(item)}'
+            f'{_origin_chips(item, lang)}'
             f'<span>{html.escape(ts)}</span><span class="mono">#{html.escape(str(seq))}</span></div>'
             f'{body_html}{raw_reply}</div></div>')
 
 
-def render_human_html(item):
-    """右栏：人的留言与方向指令（右对齐气泡）。"""
+def render_human_html(item, lang="zh"):
+    """主对话流中用户的输入气泡（双语）。"""
     if item.get("role") != "human":
         return ""
     text = str(item.get("text") or "")
     ts = str(item.get("ts") or "")[5:19].replace("T", " ")
     seq = item.get("seq", "")
-    tag, _tone = _kind_badge(item)
+    tag, _tone = _kind_badge(item, lang)
     directive = " directive" if text.startswith("/override") else ""
     return (f'<div class="human-bubble-row" data-seq="{html.escape(str(seq))}" '
             f'data-origin="{html.escape(str(item.get("origin") or ""))}" '
             f'data-day="{html.escape(str(item.get("ts") or "")[:10])}">'
             f'<div class="human-meta"><span class="badge accent">{html.escape(tag)}</span>'
-            f'{_origin_chips(item)}'
+            f'{_origin_chips(item, lang)}'
             f'<span>{html.escape(ts)}</span><span class="mono">#{html.escape(str(seq))}</span></div>'
             f'<div class="human-bubble{directive}">{html.escape(text)}</div></div>')
 
 
-def _day_blocks(items, renderer, empty_text):
+def _day_blocks(items, renderer, empty_text, lang="zh"):
     parts = []
     last_day = None
     prev = None
@@ -291,22 +286,23 @@ def _day_blocks(items, renderer, empty_text):
         if day and day != last_day:
             parts.append(f'<div class="chat-day">{html.escape(day)}</div>')
             last_day = day
-        sep = _phase_sep(x, prev)
+        sep = _phase_sep(x, prev, lang)
         if sep:
             parts.append(sep)
-        rendered = renderer(x)
+        rendered = renderer(x, lang) if renderer in (render_event_html, render_human_html) else renderer(x)
         if rendered:
             parts.append(rendered)
         prev = x
     return "\n".join(parts) or f'<div class="empty">{empty_text}</div>'
 
 
-def _steps_html(rows):
-    """把一个 turn 的执行步骤渲染为可折叠步骤卡。"""
+def _steps_html(rows, lang="zh"):
+    """把一个 turn 的执行步骤渲染为可折叠步骤卡（双语）。"""
     if not rows:
         return ""
     rows = sorted(rows, key=lambda r: int(r.get("seq", 0) or 0))
-    parts = [f'<details class="trace-box"><summary>执行步骤 · {len(rows)} 步</summary><div class="trace-list">']
+    parts = [f'<details class="trace-box"><summary>' + html.escape(tr(lang, "steps_title", n=len(rows))) +
+             '</summary><div class="trace-list">']
     for r in rows:
         cls = "ok" if r.get("ok", True) else "fail"
         tstr = str(r.get("ts") or "")[11:19]
@@ -320,16 +316,16 @@ def _steps_html(rows):
     return "".join(parts)
 
 
-def _queue_actions_html(seq):
+def _queue_actions_html(seq, lang="zh"):
     seq = html.escape(str(seq))
     return (f'<div class="queue-actions" data-seq="{seq}">'
-            f'<span class="mono muted">队列 #{seq}</span>'
-            f'<button type="button" class="btn sm" data-pin="{seq}">置顶</button>'
-            f'<button type="button" class="btn sm primary" data-force="{seq}">强制递交会话</button>'
+            f'<span class="mono muted">{html.escape(tr(lang, "queue_label", n=seq))}</span>'
+            f'<button type="button" class="btn sm" data-pin="{seq}">{html.escape(tr(lang, "pin"))}</button>'
+            f'<button type="button" class="btn sm primary" data-force="{seq}">{html.escape(tr(lang, "force_submit"))}</button>'
             f'</div>')
 
 
-def _dialog_blocks(items, traces, queue_state=None):
+def _dialog_blocks(items, traces, queue_state=None, lang="zh"):
     """主对话流：按时间交错呈现你的输入与 Manager 回复，并挂接执行步骤卡。"""
     by_turn = {}
     for t in (traces or []):
@@ -343,33 +339,39 @@ def _dialog_blocks(items, traces, queue_state=None):
         if day and day != last_day:
             parts.append(f'<div class="chat-day">{html.escape(day)}</div>')
             last_day = day
-        sep = _phase_sep(x, prev)
+        sep = _phase_sep(x, prev, lang)
         if sep:
             parts.append(sep)
-        rendered = render_human_html(x) if x.get("role") == "human" else render_event_html(x)
+        rendered = render_human_html(x, lang) if x.get("role") == "human" else render_event_html(x, lang)
         if rendered:
             tid = str(x.get("turn_id") or "")
-            steps = _steps_html(by_turn.get(tid)) if tid else ""
-            actions = _queue_actions_html(x.get("inbox_seq")) if x.get("origin") == "manager_queue_notice" else ""
+            steps = _steps_html(by_turn.get(tid), lang) if tid else ""
+            actions = _queue_actions_html(x.get("inbox_seq"), lang) if x.get("origin") == "manager_queue_notice" else ""
             parts.append(rendered + (f'<div class="trace-slot">{steps}{actions}</div>' if (steps or actions) else ""))
         prev = x
-    return "\n".join(parts) or '<div class="empty">暂无对话。输入一句指令，Manager 会即时判断并汇报执行步骤。</div>'
+    return "\n".join(parts) or f'<div class="empty">{html.escape(tr(lang, "empty_dialog"))}</div>'
 
 
 def render_input_page(token, poll_ms=1500, initial_items=None, initial_offset=0,
-                      status=None, initial_trace=None, trace_offset=0, queue_state=None):
+                      status=None, initial_trace=None, trace_offset=0, queue_state=None, lang="zh"):
     initial_items = initial_items or []
     status = status or {}
+    code = lang_of(lang)
+    bundle = dict_of(code)
+    bundle_json = json.dumps(bundle, ensure_ascii=False).replace("<", "\\u003c")
     status_json = json.dumps(status, ensure_ascii=False).replace("<", "\\u003c")
     queue_json = json.dumps(queue_state or {}, ensure_ascii=False).replace("<", "\\u003c")
     trace_json = json.dumps(initial_trace or [], ensure_ascii=False).replace("<", "\\u003c")
     last_backfilled = bool(initial_items[-1].get("backfilled")) if initial_items else None
-    thread_html = _dialog_blocks(initial_items, initial_trace or [], queue_state)
-    template = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
+    thread_html = _dialog_blocks(initial_items, initial_trace or [], queue_state, code)
+    template = """<!doctype html><html lang="__LANG_CODE__"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ManagerAgent · 人机对话</title><style>__CSS__
+<title>__T_BRAND__</title><style>__CSS__
 body.chat-page .topbar-inner{max-width:1440px}
 body.chat-page .nav a.active{background:var(--accent-soft);color:var(--accent);font-weight:600}
+.lang-switch{display:inline-flex;gap:3px;margin-right:10px;padding:2px;border:0.5px solid var(--border);border-radius:var(--radius-sm,8px)}
+.lang-switch a{font-size:11px;padding:1px 7px;border-radius:5px;color:var(--muted)}
+.lang-switch a.active{background:var(--accent-soft);color:var(--accent);font-weight:600}
 .thread-wrap{scroll-behavior:smooth}
 .origin-chip{display:inline-flex;align-items:center;font-size:10.5px;padding:1px 6px;border-radius:5px;background:var(--surface-3);color:var(--text-2);border:0.5px solid var(--border)}
 .origin-chip.accent{background:var(--accent-soft);color:var(--accent)}
@@ -394,32 +396,32 @@ body.chat-page .nav a.active{background:var(--accent-soft);color:var(--accent);f
 .queue-item{padding:7px 9px;margin-bottom:6px;border:0.5px solid var(--border);border-radius:var(--border-radius-md);background:var(--background);font-size:11.5px;line-height:1.5}
 </style></head><body class="chat-page">
 <header class="topbar"><div class="topbar-inner">
-  <div class="brand"><span class="brand-mark">&gt;</span><span>ManagerAgent 人机对话</span>
-  <span class="brand-sub">你说 · Manager 判断并执行 · 步骤可见</span></div>
-  <nav class="nav"><a href="/" class="active">人机对话</a><a href="/dashboard">项目看板</a>
-    <a href="/dashboard/tree.html">方向树</a><a href="/dashboard/activity.html">运行与治理</a></nav>
-  <div class="topmeta"><span class="dot" style="color:var(--ok)"></span>低资源模式</div>
+  <div class="brand"><span class="brand-mark">&gt;</span><span>__T_BRAND__</span>
+  <span class="brand-sub">__T_BRAND_SUB__</span></div>
+  <nav class="nav"><a href="/?lang=__LANG_CODE__" class="active">__T_NAV_CHAT__</a><a href="/dashboard?lang=__LANG_CODE__">__T_NAV_BOARD__</a>
+    <a href="/dashboard/tree.html?lang=__LANG_CODE__">__T_NAV_TREE__</a><a href="/dashboard/activity.html?lang=__LANG_CODE__">__T_NAV_ACTIVITY__</a></nav>
+  <div class="topmeta"><span class="lang-switch"><a href="/?lang=zh" class="__LANG_ZH_ACTIVE__">中文</a><a href="/?lang=en" class="__LANG_EN_ACTIVE__">EN</a></span><span class="dot" style="color:var(--ok)"></span>__T_LOW_RESOURCE__</div>
 </div></header>
 <div class="chat-status" id="status"></div>
 <div class="chat-banner" id="banner"></div>
 <div class="chat-main">
   <section class="chat-left">
-    <div class="pane-head"><div><h2>与 Manager 对话</h2><span class="pane-sub">指令 · 回复 · 执行步骤</span></div>
+    <div class="pane-head"><div><h2>__T_PANE_CHAT_TITLE__</h2><span class="pane-sub">__T_PANE_CHAT_SUB__</span></div>
       <div style="display:flex;align-items:center;gap:8px">
-        <label class="pane-toggle"><input type="checkbox" id="hideSys"> 隐藏系统审计</label>
+        <label class="pane-toggle"><input type="checkbox" id="hideSys"> __T_HIDE_SYS__</label>
         <span class="badge" id="eventCount">0</span></div></div>
     <div class="thread-wrap" id="thread">__THREAD__</div>
-    <button class="btn sm" id="bottom">↓ 回到底部</button>
+    <button class="btn sm" id="bottom">__T_BOTTOM__</button>
   </section>
   <aside class="chat-right">
-    <div class="pane-head"><div><h2>治理与排队</h2><span class="pane-sub">当前状态 · 待递交消息</span></div>
+    <div class="pane-head"><div><h2>__T_PANE_SIDE_TITLE__</h2><span class="pane-sub">__T_PANE_SIDE_SUB__</span></div>
       <span class="badge accent" id="queueCount">0</span></div>
     <div class="side-panel">
-      <div class="side-title">排队中的消息</div>
-      <div id="queuePanel" class="queue-empty">暂无排队消息</div>
-      <div class="side-title" style="margin-top:12px">当前治理状态</div>
+      <div class="side-title">__T_QUEUE_TITLE__</div>
+      <div id="queuePanel" class="queue-empty">__T_QUEUE_EMPTY__</div>
+      <div class="side-title" style="margin-top:12px">__T_STATUS_TITLE__</div>
       <div class="side-grid" id="sideStatus"></div>
-      <div class="side-title" style="margin-top:12px">快捷指令</div>
+      <div class="side-title" style="margin-top:12px">__T_QUICK_TITLE__</div>
       <div class="quick-cmds">
         <button type="button" class="chip" data-cmd="/init">/init</button>
         <button type="button" class="chip" data-cmd="/tree">/tree</button>
@@ -432,14 +434,16 @@ body.chat-page .nav a.active{background:var(--accent-soft);color:var(--accent);f
 </div>
 <div class="composer"><div class="chat-composer-inner">
   <form class="composer-box" id="f"><span class="composer-prompt">&gt;</span>
-    <input type="text" id="text" placeholder="输入方向指令或命令，回车即入队…" autocomplete="off" required>
-    <button class="btn primary" type="submit">发送</button></form>
+    <input type="text" id="text" placeholder="__T_INPUT_PLACEHOLDER__" autocomplete="off" required>
+    <button class="btn primary" type="submit">__T_SEND__</button></form>
   <div class="chat-composer-row">
-    <input class="input" style="max-width:420px" type="text" id="overrides" placeholder="可选覆盖键：branch:b_feature_x,autonomy:*.exploration">
-    <span class="chat-composer-hint">/override &lt;方向&gt; · /confirm &lt;id&gt; · /rollback &lt;node&gt; · /presence online|offline · /pause · /resume · /cycle</span>
+    <input class="input" style="max-width:420px" type="text" id="overrides" placeholder="__T_OVERRIDES_PLACEHOLDER__">
+    <span class="chat-composer-hint">__T_COMPOSER_HINT__</span>
   </div>
 </div></div>
 <script>
+const T = __I18N__;
+const LANG = '__LANG_CODE__';
 const TOKEN = __TOKEN__;
 const POLL_MS = __POLL_MS__;
 let offset = __OFFSET__, traceOffset = __TRACE_OFFSET__;
@@ -458,48 +462,30 @@ let eventCount = seenDialog.size;
 let phaseDialog = __LAST_BACKFILLED__;
 let hideSys = false;
 let failBackoff = POLL_MS;
-const ORIGIN = {
-  human_input:'输入框', human_directive:'绝对方向', manager_reply:'Manager 回复',
-  manager_online_reply:'Manager 回复', manager_queue_notice:'排队通知',
-  manager_note:'Manager 判断', system_audit:'系统审计'
-};
-const LABEL = {
-  last_skip_reason:'跳过原因', codex_running:'Codex 进程', codex_model_working:'模型工作中',
-  paused_now:'已暂停', total_cycles:'周期数', total_advances:'推进数',
-  pending_human_reviews:'待裁决', pending_questions:'待协商', last_cycle_at:'最近周期',
-  node:'节点', branch:'枝', rollback_point:'回滚点', key_node_count:'关键节点',
-  active_branch_count:'活跃枝', presence:'在线状态', pending_reviews:'待裁决',
-  pending_messages:'队列', action:'动作', autonomy:'自治级别', level:'授权级别'
-};
-const SKIP = {
-  codex_model_working:'Codex 模型工作中', codex_model_working_before_dispatch:'派发前发现模型工作',
-  codex_running:'Codex 进程在（旧口径）', paused_codex_network_error:'网络错误暂停中',
-  human_pause:'人工暂停中', await_human:'等待人类裁决', no_new_summary:'无新摘要',
-  guard_redline:'护栏红线降级', initialized:'已建立基线', hold:'暂不推进', a3_redline:'A3 红线硬拦'
-};
+const ORIGIN = T.origin, LABEL = T.field, SKIP = T.skip, B = T.badge;
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function badge(txt,tone){return '<span class="badge '+(tone||'')+'">'+esc(txt)+'</span>';}
 function fmtVal(k,v){
-  if(typeof v==='boolean')return v?'是':'否';
+  if(typeof v==='boolean')return v?T.online:T.offline;
   if(k==='last_skip_reason')return SKIP[String(v)]||String(v);
-  if(k==='presence')return String(v)==='online'?'在线':'离线';
+  if(k==='presence')return String(v)==='online'?T.online:T.offline;
   return String(v).slice(0,80);
 }
 function kindOf(x){
-  const role=x.role||'system', text=String(x.text||'');
-  if(role==='human')return text.startsWith('/override')?['方向指令','accent']:(text.startsWith('/')?['命令','accent']:['留言','accent']);
+  const role=x.role||'system', text=String(x.text||''), low=text.toLowerCase();
+  if(role==='human')return text.startsWith('/override')?[B.direction_cmd,'accent']:(text.startsWith('/')?[B.command,'accent']:[B.message,'accent']);
   if(role==='manager'){
     const o=String(x.origin||'');
-    if(o==='manager_queue_notice')return ['排队','warn'];
-    if(o==='manager_online_reply')return ['回复','manager'];
-    if(text.includes('决策')||text.includes('开枝')||text.includes('冻结'))return ['决策','manager'];
-    if(text.includes('裁决')||text.includes('等待')||text.includes('分歧'))return ['待协商','warn'];
-    if(text.includes('hold')||text.includes('暂不推进'))return ['暂缓',''];
-    return ['回执','manager'];
+    if(o==='manager_queue_notice')return [B.queued,'warn'];
+    if(o==='manager_online_reply')return [B.reply,'manager'];
+    if(text.includes('决策')||text.includes('开枝')||text.includes('冻结')||low.includes('branch')||low.includes('freeze'))return [B.decision,'manager'];
+    if(text.includes('裁决')||text.includes('等待')||text.includes('分歧')||low.includes('arbitrat'))return [B.ask,'warn'];
+    if(low.includes('hold')||text.includes('暂不推进'))return [B.hold,''];
+    return [B.reply,'manager'];
   }
-  if(text.includes('网络错误')||text.includes('暂停'))return ['网络暂停','warn'];
-  if(text.includes('模型在工作')||text.includes('跳过'))return ['跳过','warn'];
-  return ['系统',''];
+  if(text.includes('网络错误')||text.includes('暂停')||low.includes('network')||low.includes('paused'))return [B.net_pause,'warn'];
+  if(text.includes('模型在工作')||text.includes('跳过')||low.includes('skip')||low.includes('working'))return [B.skip,'warn'];
+  return [B.system,''];
 }
 function structured(txt){
   const s=String(txt||'').trim();
@@ -513,32 +499,34 @@ function structured(txt){
     return '<span class="badge'+tone+'">'+esc(LABEL[k])+' <b>'+esc(fmtVal(k,o[k]))+'</b></span>';
   });
   if(!parts.length)return '';
-  return '<div class="chat-kv">'+parts.join('')+'</div><details class="chat-detail"><summary>原始 JSON</summary><pre class="code-block">'+esc(JSON.stringify(o,null,2).slice(0,2500))+'</pre></details>';
+  return '<div class="chat-kv">'+parts.join('')+'</div><details class="chat-detail"><summary>'+esc(T.raw_json)+'</summary><pre class="code-block">'+esc(JSON.stringify(o,null,2).slice(0,2500))+'</pre></details>';
 }
 function sideCell(k,v,tone){return '<div class="side-cell"><div class="k">'+esc(k)+'</div><div class="v '+(tone||'')+'">'+esc(v)+'</div></div>';}
 function renderStatus(s){
   const pending=(s.pending_reviews||0)+(s.pending_questions||0);
-  const codex=s.codex_model_working?'Codex 模型工作中':'Codex 空闲（'+(s.codex_resident||0)+' 常驻）';
+  const F=LABEL;
+  const codex=s.codex_model_working?T.codex_busy:T.codex_idle.replace('{n}',String(s.codex_resident||0));
+  const pres=s.presence==='offline'?T.offline:T.online;
   statusEl.innerHTML=[
-    badge('节点 '+esc(s.node||'-')),
-    badge('枝 '+(s.branch||'主干')),
-    badge('人 '+(s.presence==='offline'?'离线':'在线'), s.presence==='offline'?'warn':'ok'),
-    badge('待裁决 '+pending, pending>0?'warn':'ok'),
-    badge('队列 '+(s.pending_messages||0)),
-    badge('周期 '+(s.total_cycles||0)+' / 推进 '+(s.total_advances||0)),
-    badge('状态 '+esc(s.last_skip_label||'-'), (s.paused_until||pending>0)?'warn':''),
+    badge(F.node+' '+esc(s.node||'-')),
+    badge(F.branch+' '+(s.branch||T.main_branch)),
+    badge(T.role_you+' '+esc(pres), s.presence==='offline'?'warn':'ok'),
+    badge(F.pending_reviews+' '+pending, pending>0?'warn':'ok'),
+    badge(F.pending_messages+' '+(s.pending_messages||0)),
+    badge(F.total_cycles+' '+(s.total_cycles||0)+' / '+F.total_advances+' '+(s.total_advances||0)),
+    badge(F.last_skip_reason+' '+esc(s.last_skip_label||'-'), (s.paused_until||pending>0)?'warn':''),
     badge(codex, s.codex_model_working?'warn':'ok')
   ].join('');
   sideEl.innerHTML=[
-    sideCell('当前节点', s.node||'-', 'ok'),
-    sideCell('当前枝', s.branch||'主干'),
-    sideCell('回滚点', s.rollback_point||'-'),
-    sideCell('在线状态', s.presence==='offline'?'离线':'在线', s.presence==='offline'?'warn':'ok'),
+    sideCell(F.node, s.node||'-', 'ok'),
+    sideCell(F.branch, s.branch||T.main_branch),
+    sideCell(F.rollback_point, s.rollback_point||'-'),
+    sideCell(F.presence, pres, s.presence==='offline'?'warn':'ok'),
     sideCell('Codex', codex, s.codex_model_working?'warn':'ok'),
-    sideCell('最近状态', s.last_skip_label||'-', pending>0?'warn':'')
+    sideCell(F.last_skip_reason, s.last_skip_label||'-', pending>0?'warn':'')
   ].join('');
   banner.innerHTML=pending>0
-    ? '<div class="callout warn"><div><strong>有 '+pending+' 项待裁决</strong> · 离线自主枝或关键节点方向分歧。用 /confirm &lt;review_id&gt; 或 /rollback &lt;node_id&gt; 裁决。</div></div>'
+    ? '<div class="callout warn"><div><strong>'+esc(T.pending_banner.replace('{n}',String(pending)))+'</strong></div></div>'
     : '';
 }
 function dayDiv(container,day,state){
@@ -552,19 +540,19 @@ function originKey(x){
 }
 function originChips(x){
   const o=originKey(x);
-  let label=ORIGIN[o]||(x.role==='manager'?'Manager':'系统');
-  const ref=(o==='manager_reply'?x.reply_to:x.inbox_seq);
-  if(ref!=null&&ref!=='')label+=' · '+(o==='manager_reply'?'回复':'队列')+' #'+ref;
+  let label=ORIGIN[o]||(x.role==='manager'?'Manager':T.role_system);
+  const ref=(o==='manager_reply'||o==='manager_online_reply'||o==='manager_queue_notice')?x.reply_to:x.inbox_seq;
+  if(ref!=null&&ref!=='')label+=' · '+((o==='manager_reply'||o==='manager_online_reply'||o==='manager_queue_notice')?B.reply:LABEL.pending_messages)+' #'+ref;
   const tone=x.role==='human'?' accent':(x.role==='manager'?' manager':'');
   let s='<span class="origin-chip'+tone+'">'+esc(label)+'</span>';
-  if(x.backfilled)s+='<span class="origin-chip muted">回填</span>';
+  if(x.backfilled)s+='<span class="origin-chip muted">'+esc(ORIGIN.backfilled)+'</span>';
   return s;
 }
 function phaseSep(container,x,state){
   const cur=!!x.backfilled,prev=window['phase'+state];
   if(prev!==null&&prev!==cur){
     const dv=document.createElement('div');dv.className='chat-sep';
-    dv.textContent=cur?'历史回填段 · 队列编号已归入来源标签':'实时会话段';
+    dv.textContent=cur?T.history_phase:T.live_phase;
     container.appendChild(dv);
   }
   window['phase'+state]=cur;
@@ -575,23 +563,23 @@ function visibleEventCount(){
 function renderSteps(rows){
   if(!rows||!rows.length)return '';
   const items=rows.slice().sort((a,b)=>Number(a.seq||0)-Number(b.seq||0));
-  return '<details class="trace-box"><summary>执行步骤 · '+items.length+' 步</summary><div class="trace-list">'+
+  return '<details class="trace-box"><summary>'+esc(T.steps_title.replace('{n}',String(items.length)))+'</summary><div class="trace-list">'+
     items.map(r=>'<div class="trace-row"><span class="trace-dot '+(r.ok===false?'fail':'ok')+'"></span>'+
       '<span class="mono">'+esc(r.action||'')+'</span><span>'+esc(r.summary||'')+'</span>'+
       '<span class="trace-ts mono">'+esc(String(r.ts||'').slice(11,19))+'</span></div>').join('')+'</div></details>';
 }
 function queueActions(seq){
   const s=esc(seq);
-  return '<div class="queue-actions" data-seq="'+s+'"><span class="mono muted">队列 #'+s+'</span>'+
-    '<button type="button" class="btn sm" data-pin="'+s+'">置顶</button>'+
-    '<button type="button" class="btn sm primary" data-force="'+s+'">强制递交会话</button></div>';
+  return '<div class="queue-actions" data-seq="'+s+'"><span class="mono muted">'+esc(T.queue_label.replace('{n}',s))+'</span>'+
+    '<button type="button" class="btn sm" data-pin="'+s+'">'+esc(T.pin)+'</button>'+
+    '<button type="button" class="btn sm primary" data-force="'+s+'">'+esc(T.force_submit)+'</button></div>';
 }
 function renderQueue(q){
   const items=(q&&q.queued_busy)||[];
   document.getElementById('queueCount').textContent=items.length;
   queuePanel.innerHTML=items.length
     ? items.map(m=>'<div class="queue-item"><div><span class="mono">#'+esc(m.seq)+'</span> '+esc(String(m.text||'').slice(0,120))+'</div>'+queueActions(m.seq)+'</div>').join('')
-    : '<div class="queue-empty">暂无排队消息</div>';
+    : '<div class="queue-empty">'+esc(T.queue_empty)+'</div>';
 }
 function applyTrace(rows){
   for(const t of (rows||[])){const k=String(t.turn_id||'');if(k)(traceByTurn[k]=traceByTurn[k]||[]).push(t);}
@@ -618,12 +606,12 @@ function appendMsg(x){
       '<span>'+esc(String(x.ts||'').slice(5,19).replace('T',' '))+'</span><span class="mono">#'+seq+'</span></div>'+
       '<div class="human-bubble'+(text.startsWith('/override')?' directive':'')+'">'+esc(text)+'</div></div>';
   }else{
-    const label=role==='manager'?'Manager':'系统',glyph=role==='manager'?'M':'!';
+    const label=role==='manager'?T.role_manager:T.role_system,glyph=role==='manager'?'M':'!';
     const [tag,tone]=kindOf(x),sHtml=structured(x.text);
     const tHtml=sHtml?'':'<div class="chat-card">'+esc(x.text||'')+'</div>';
     let extra='';
     if(x.detail&&typeof x.detail==='object'){
-      try{extra+='<details class="chat-detail"><summary>详情</summary><pre class="code-block">'+esc(JSON.stringify(x.detail,null,2).slice(0,2500))+'</pre></details>';}catch(e){}
+      try{extra+='<details class="chat-detail"><summary>'+esc(T.details)+'</summary><pre class="code-block">'+esc(JSON.stringify(x.detail,null,2).slice(0,2500))+'</pre></details>';}catch(e){}
     }
     html='<div class="chat-msg '+role+'" data-seq="'+seq+'" data-turn="'+esc(tid)+'" data-origin="'+esc(origin)+'">'+
       '<div class="chat-avatar">'+glyph+'</div><div class="chat-content"><div class="chat-meta">'+
@@ -671,22 +659,22 @@ document.addEventListener('click',async e=>{
   const body=new URLSearchParams({token:TOKEN,seq:seq});
   try{
     const r=await fetch(url,{method:'POST',body:body});const j=await r.json();
-    if(!j.ok){banner.innerHTML='<div class="callout warn"><div>操作失败：'+esc(j.error||'unknown')+'</div></div>';return;}
+    if(!j.ok){banner.innerHTML='<div class="callout warn"><div>'+esc(T.op_failed)+esc(j.error||'unknown')+'</div></div>';return;}
     document.querySelectorAll('.queue-actions[data-seq="'+seq+'"]').forEach(el=>{
-      el.innerHTML='<span class="mono">'+(pin?'已置顶，等 Codex 空闲后优先递交':'已强制递交，正在顶入会话')+'</span>';
+      el.innerHTML='<span class="mono">'+esc(pin?T.pinned_done:T.forced_done)+'</span>';
     });
     poll();
-  }catch(err){banner.innerHTML='<div class="callout warn"><div>操作异常：'+esc(String(err))+'</div></div>';}
+  }catch(err){banner.innerHTML='<div class="callout warn"><div>'+esc(T.op_error)+esc(String(err))+'</div></div>';}
 });
 setInterval(poll,POLL_MS);poll();
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll();});
 thread.addEventListener('scroll',()=>{if(thread.scrollHeight-thread.scrollTop-thread.clientHeight<40)bottomBtn.style.display='none';});
 bottomBtn.addEventListener('click',()=>{thread.scrollTop=thread.scrollHeight;bottomBtn.style.display='none';});
 async function sendText(text,overrides){
-  const body=new URLSearchParams({token:TOKEN,text:text,overrides:overrides||''});
+  const body=new URLSearchParams({token:TOKEN,text:text,overrides:overrides||'',lang:LANG});
   try{const r=await fetch('/api/input',{method:'POST',body:body});const j=await r.json();
-    if(!j.ok)banner.innerHTML='<div class="callout warn"><div>入队失败：'+esc(j.error||'unknown')+'</div></div>';
-  }catch(err){banner.innerHTML='<div class="callout warn"><div>入队异常：'+esc(String(err))+'</div></div>';}
+    if(!j.ok)banner.innerHTML='<div class="callout warn"><div>'+esc(T.enqueue_failed)+esc(j.error||'unknown')+'</div></div>';
+  }catch(err){banner.innerHTML='<div class="callout warn"><div>'+esc(T.enqueue_error)+esc(String(err))+'</div></div>';}
   poll();
 }
 document.querySelectorAll('.quick-cmds .chip').forEach(b=>b.addEventListener('click',()=>sendText(b.dataset.cmd,'')));
@@ -698,17 +686,25 @@ document.getElementById('f').addEventListener('submit',async e=>{
   t.value='';ov.value='';t.focus();
 });
 </script></body></html>"""
-    return (template
-            .replace("__CSS__", _design_css())
-            .replace("__THREAD__", thread_html)
-            .replace("__TOKEN__", json.dumps(token))
-            .replace("__POLL_MS__", str(int(poll_ms)))
-            .replace("__OFFSET__", str(int(initial_offset or 0)))
-            .replace("__TRACE_OFFSET__", str(int(trace_offset or 0)))
-            .replace("__TRACE_ITEMS__", trace_json)
-            .replace("__QUEUE__", queue_json)
-            .replace("__LAST_BACKFILLED__", "null" if last_backfilled is None else ("true" if last_backfilled else "false"))
-            .replace("__STATUS__", status_json))
+    out = (template
+           .replace("__CSS__", _design_css())
+           .replace("__I18N__", bundle_json)
+           .replace("__THREAD__", thread_html)
+           .replace("__TOKEN__", json.dumps(token))
+           .replace("__POLL_MS__", str(int(poll_ms)))
+           .replace("__OFFSET__", str(int(initial_offset or 0)))
+           .replace("__TRACE_OFFSET__", str(int(trace_offset or 0)))
+           .replace("__TRACE_ITEMS__", trace_json)
+           .replace("__QUEUE__", queue_json)
+           .replace("__LANG_CODE__", code)
+           .replace("__LANG_ZH_ACTIVE__", "active" if code == "zh" else "")
+           .replace("__LANG_EN_ACTIVE__", "active" if code == "en" else "")
+           .replace("__LAST_BACKFILLED__", "null" if last_backfilled is None else ("true" if last_backfilled else "false"))
+           .replace("__STATUS__", status_json))
+    for key, value in bundle.items():
+        if isinstance(value, str):
+            out = out.replace("__T_" + key.upper() + "__", html.escape(value))
+    return out
 
 
 def make_handler(queue, token, wake_cmd=None, poll_ms=1500):
@@ -779,6 +775,7 @@ def make_handler(queue, token, wake_cmd=None, poll_ms=1500):
         def do_GET(self):
             u = urlparse(self.path)
             q = parse_qs(u.query)
+            lang = q.get("lang", ["zh"])[0]
             if u.path in ("/", "/index.html"):
                 snap = convo.read_since_offset(limit=120)
                 tsnap = trace.read_since_offset(limit=300)
@@ -787,7 +784,7 @@ def make_handler(queue, token, wake_cmd=None, poll_ms=1500):
                     initial_items=snap["items"], initial_offset=snap["offset"],
                     initial_trace=tsnap["items"], trace_offset=tsnap["offset"],
                     queue_state=queue_snapshot(queue),
-                    status=lightweight_status(queue)),
+                    status=lightweight_status(queue, lang), lang=lang),
                     "text/html; charset=utf-8")
             if u.path.startswith("/dashboard"):
                 res = self._static_dashboard(u.path)
@@ -797,7 +794,7 @@ def make_handler(queue, token, wake_cmd=None, poll_ms=1500):
             if u.path == "/api/status":
                 if (self.headers.get("X-Token") or q.get("token", [""])[0]) != token:
                     return self._send(401, {"ok": False, "error": "unauthorized"}, "application/json")
-                return self._send(200, {"ok": True, "status": lightweight_status(queue),
+                return self._send(200, {"ok": True, "status": lightweight_status(queue, lang),
                                         "queue": queue.stats()}, "application/json")
             if u.path == "/api/conversation":
                 if (self.headers.get("X-Token") or q.get("token", [""])[0]) != token:
@@ -811,7 +808,7 @@ def make_handler(queue, token, wake_cmd=None, poll_ms=1500):
                                         "has_more": snap["has_more"],
                                         "trace": tsnap["items"], "trace_offset": tsnap["offset"],
                                         "queue": queue_snapshot(queue),
-                                        "status": lightweight_status(queue)}, "application/json")
+                                        "status": lightweight_status(queue, lang)}, "application/json")
             if u.path == "/api/replies":
                 if (self.headers.get("X-Token") or q.get("token", [""])[0]) != token:
                     return self._send(401, {"ok": False, "error": "unauthorized"}, "application/json")
@@ -828,7 +825,8 @@ def make_handler(queue, token, wake_cmd=None, poll_ms=1500):
             if urlparse(self.path).path == "/api/input":
                 text = (form.get("text") or [""])[0]
                 ov = [x.strip() for x in (form.get("overrides") or [""])[0].split(",") if x.strip()]
-                res = queue.enqueue(text, kind="input", overrides=ov)
+                res = queue.enqueue(text, kind="input", overrides=ov,
+                                    lang=(form.get("lang") or ["zh"])[0])
                 if not res.get("ok"):
                     return self._send(400, res, "application/json")
                 wake = self._wake()

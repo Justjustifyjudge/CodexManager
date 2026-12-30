@@ -14,6 +14,7 @@ import json
 from action_trace import ActionTrace
 from codex_activity import probe_codex_activity
 from context_manager import SYSTEM_PROMPT
+from i18n import lang_of, t as tr
 from store import clip, now_iso
 
 ONLINE_PROMPT = """当前时间：{now}
@@ -25,6 +26,7 @@ ONLINE_PROMPT = """当前时间：{now}
 
 Codex 模型工作状态：{codex_busy}（信号：{codex_signals}）
 用户是否显式强制递交会话：{force}
+回复语言：{language}（reply 与 reason 必须使用该语言）
 
 请以严格 JSON 输出你的回复与决策，不要 Markdown 代码块、不要额外解释：
 {{"reply":"给用户的中文自然语言回复：先说明你理解了什么、基于当前状态准备做什么或为什么暂不执行，2-4 句","decision":"advance|hold|ask_human","reason":"中文简短理由","next_instruction":"给 Codex 的一条范围受限的可执行指令；hold/ask_human 时为空字符串","confidence":0.8,"estimated_minutes":30,"reversible":true,"key_node":false,"key_reasons":[],"alternatives":[],"selected_branch":null,"exploration":false,"loop_guard":false,"redline":false}}
@@ -50,15 +52,16 @@ def _extract_reply(raw_text, fallback):
     return fallback
 
 
-def _trace_tool(k, trace, turn_id, seq, name, args):
+def _trace_tool(k, trace, turn_id, seq, name, args, lang="zh"):
+    verb = "读取 " if lang_of(lang) == "zh" else "read "
     try:
         out = k.tools.call(name, **args)
-        trace.add(turn_id, seq, "tool", "读取 " + name, tool=name, args=args,
+        trace.add(turn_id, seq, "tool", verb + name, tool=name, args=args,
                   result=clip(json.dumps(out, ensure_ascii=False, default=str), 600), ok=True)
         return out
     except Exception as e:
-        trace.add(turn_id, seq, "tool", "读取 " + name + " 失败", tool=name, args=args,
-                  result=str(e)[:300], ok=False)
+        trace.add(turn_id, seq, "tool", verb + name + (" 失败" if lang_of(lang) == "zh" else " failed"),
+                  tool=name, args=args, result=str(e)[:300], ok=False)
         return {}
 
 
@@ -66,20 +69,21 @@ def run_online_turn(k, rec, force=False):
     """执行一次在线对话 turn；返回 handler 结果（含 queue 标记时不结束队列消息）。"""
     seq = int(rec["seq"])
     text = str(rec.get("text") or "").strip()
+    lang = lang_of(rec.get("lang"))
     turn_id = str(rec.get("turn_id") or ("t_" + now_iso().replace(":", "").replace("+", "_") + "_" + str(seq)))
     trace = ActionTrace(k.store)
     state = k.state()
     act = probe_codex_activity(k.cfg, state)
     state["codex_activity"] = {key: act[key] for key in ("busy", "reasons", "resident_process_count")}
     busy = bool(act["busy"])
-    trace.add(turn_id, seq, "accept", "已接单，正在检查 Codex 状态并编译上下文",
+    trace.add(turn_id, seq, "accept", tr(lang, "trace_accept"),
               detail={"busy": busy, "reasons": act["reasons"], "force": bool(force)})
 
     if busy and not force:
-        signals = "、".join(act["reasons"]) or "模型工作中"
-        reply = ("Codex 正在回复中（" + signals + "），你的消息已排队准备递交，本轮不写 DS 上下文。"
-                 "可点「置顶」排到队首，或点「强制递交会话」立即顶入并派发独立新会话。")
-        trace.add(turn_id, seq, "queued", "Codex 真工作中，消息进入排队，未写 DS 上下文",
+        signals = "、".join(act["reasons"]) if lang == "zh" else ", ".join(act["reasons"])
+        signals = signals or ("模型工作中" if lang == "zh" else "model working")
+        reply = tr(lang, "queue_notice", signals=signals)
+        trace.add(turn_id, seq, "queued", tr(lang, "trace_queued"),
                   detail={"busy": busy, "reasons": act["reasons"]})
         k.convo.append("manager", "manager_queued", reply,
                        {"seq": seq, "turn_id": turn_id, "queued": True},
@@ -90,7 +94,7 @@ def run_online_turn(k, rec, force=False):
         return {"ok": True, "queue": "queued_busy", "text": reply, "turn_id": turn_id}
 
     if busy and force:
-        trace.add(turn_id, seq, "force_override", "用户显式强制递交：放行本次 DS 上下文写入与并发新会话派发",
+        trace.add(turn_id, seq, "force_override", tr(lang, "trace_force"),
                   detail={"reasons": act["reasons"], "user_authorized": True, "no_kill": True})
         k.store.audit("force_dispatch_override", seq=seq, turn_id=turn_id,
                       reasons=act["reasons"], user_authorized=True,
@@ -101,7 +105,7 @@ def run_online_turn(k, rec, force=False):
     guard = k.guard_watch()
     obs = {}
     for name, args in (("get_direction_tree", {}), ("get_pending_reviews", {}), ("get_context_report", {})):
-        obs[name] = _trace_tool(k, trace, turn_id, seq, name, args)
+        obs[name] = _trace_tool(k, trace, turn_id, seq, name, args, lang)
     bundle = {
         "checkpoint": k.ctx.load_checkpoint(),
         "tree_state": obs.get("get_direction_tree") or k.tree.get_tree_state(k.project),
@@ -114,9 +118,11 @@ def run_online_turn(k, rec, force=False):
         branch=scope.get("current_branch"), rollback_point=scope.get("rollback_point"),
         human_online=eff.get("human_online"), direction_statement=scope.get("direction_statement"),
         user_text=clip(text, 2000),
-        codex_busy="是（" + "、".join(act["reasons"]) + "）" if busy else "否",
-        codex_signals="、".join(act["reasons"]) or "无",
-        force="是" if force else "否",
+        codex_busy=(("是（" if lang == "zh" else "yes (") + "、".join(act["reasons"]) +
+                    ("）" if lang == "zh" else ")")) if busy else ("否" if lang == "zh" else "no"),
+        codex_signals="、".join(act["reasons"]) or ("无" if lang == "zh" else "none"),
+        force=("是" if force else "否") if lang == "zh" else ("yes" if force else "no"),
+        language=tr(lang, "llm_language"),
     )
     messages = [{"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": view["messages"][1]["content"] + "\n\n" + prompt}]
@@ -124,7 +130,7 @@ def run_online_turn(k, rec, force=False):
         raw = k.call_ds1214(messages)
         decision = k.parse_decision(raw)
         reply = _extract_reply(raw, "")
-        trace.add(turn_id, seq, "ds1214", "DS1214 判断：" + decision["decision"] + "｜" + decision["reason"],
+        trace.add(turn_id, seq, "ds1214", tr(lang, "trace_ds", decision=decision["decision"], reason=decision["reason"]),
                   result={"decision": decision["decision"], "reason": decision["reason"],
                           "next_instruction": decision["next_instruction"]},
                   detail={"confidence": decision["confidence"], "force": bool(force)})
@@ -144,9 +150,10 @@ def run_online_turn(k, rec, force=False):
     k.store.audit("online_policy_decision", seq=seq, turn_id=turn_id,
                   level=auth["level"], action=auth["action"], decision=decision["decision"],
                   force=bool(force), ds_context_written=False)
-    policy_note = "授权判定：" + str(auth["level"]) + " / " + str(auth["action"])
+    tail = ""
     if decision["decision"] != "advance" and auth["action"] not in ("ask_human", "offline_branch"):
-        policy_note += "（决策为 " + decision["decision"] + "，不派发）"
+        tail = tr(lang, "trace_policy_hold_tail", decision=decision["decision"])
+    policy_note = tr(lang, "trace_policy", level=str(auth["level"]), action=str(auth["action"]), tail=tail)
     trace.add(turn_id, seq, "policy", policy_note,
               result={"level": auth["level"], "action": auth["action"]})
 
@@ -195,7 +202,7 @@ def run_online_turn(k, rec, force=False):
         k.save_state(state)
         k.progress.derive_dashboard(state, guard)
         msg = reply or ("暂不推进：" + decision["reason"])
-        trace.add(turn_id, seq, "hold", "Manager 判定暂不推进：" + decision["reason"])
+        trace.add(turn_id, seq, "hold", tr(lang, "trace_hold", reason=decision["reason"]))
         k.convo.append("manager", "manager_reply", msg, {"seq": seq, "turn_id": turn_id},
                        origin="manager_online_reply", inbox_seq=seq, reply_to=seq,
                        turn_id=turn_id, backfilled=False)
@@ -203,7 +210,7 @@ def run_online_turn(k, rec, force=False):
 
     # advance：在线派发始终使用独立新会话，避免与正在工作的 Codex 争用 resume session
     instruction = decision["next_instruction"]
-    trace.add(turn_id, seq, "codex_dispatch_prepare", "准备派发 Codex（独立新会话）：" + clip(instruction, 300),
+    trace.add(turn_id, seq, "codex_dispatch_prepare", tr(lang, "trace_prepare", instruction=clip(instruction, 300)),
               result={"mode": "new", "force": bool(force), "busy": busy})
     result = k.dispatch_to_codex(instruction, [], force_new=True)
     k.store.append_jsonl(k.ledger_path, {"ts": now_iso(), "event": "online_dispatch_result",
@@ -248,8 +255,9 @@ def run_online_turn(k, rec, force=False):
                   ds_context_written=True, seq=seq, turn_id=turn_id,
                   autonomy=auth["level"], codex_exit=result.get("codex_exit"),
                   instruction=clip(instruction, 300))
-    trace.add(turn_id, seq, "codex_dispatch", "Codex 派发完成（" + result.get("mode", "new") +
-              "，exit=" + str(result.get("codex_exit")) + "）：" + clip(instruction, 300),
+    trace.add(turn_id, seq, "codex_dispatch", tr(lang, "trace_dispatch",
+              mode=result.get("mode", "new"), code=str(result.get("codex_exit")),
+              instruction=clip(instruction, 300)),
               result={"mode": result.get("mode"), "codex_exit": result.get("codex_exit"),
                       "output_file": result.get("output_file")},
               ds_context_written=True)

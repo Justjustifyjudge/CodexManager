@@ -13,6 +13,7 @@ from pathlib import Path
 
 from action_trace import ActionTrace
 from context_manager import SYSTEM_PROMPT
+from i18n import lang_of, t as tr
 from store import clip, now_iso
 
 PRIORITY_DOCS = ["AGENTS.md", "MEMORY.md", "PROJECT_SUMMARY.md", "README.md"]
@@ -31,7 +32,8 @@ INIT_PROMPT = """当前时间：{now}
 硬性约束：
 - 只写材料中确实存在的事实与已发生的阶段，禁止编造指标、结论或路径。
 - initial_nodes 只允许已发生的基线阶段节点，最多 {max_nodes} 个；禁止互斥方向分支或切换当前节点。
-- 保持 JSON 简短完整，确保一次输出完毕；材料不足则返回 initial_nodes 空数组。"""
+- 保持 JSON 简短完整，确保一次输出完毕；材料不足则返回 initial_nodes 空数组。
+- 请用 {language} 输出 summary、key_node_reason、direction_statement 与 pending_direction_questions。"""
 
 
 def _tool(k, trace, turn_id, seq, name, args, label=None):
@@ -109,6 +111,7 @@ def _discover_docs(k, trace, turn_id, seq, repo_root):
 
 def run_init(k, rec, force=False):
     seq = int(rec["seq"])
+    lang = lang_of(rec.get("lang"))
     tid = str(rec.get("turn_id") or ("t_" + now_iso().replace(":", "").replace("+", "_") + "_" + str(seq)))
     project = k.project
     trace = ActionTrace(k.store)
@@ -118,10 +121,9 @@ def run_init(k, rec, force=False):
     cp = k.ctx.load_checkpoint()
     if cp.get("init_baseline") and not force:
         ts = k.tree.get_tree_state(project)
-        msg = ("方向树已完成过 /init 基线初始化（" + str(cp["init_baseline"].get("ts")) +
-               "），现有 " + str(ts["key_node_count"]) + " 个关键节点、" +
-               str(len(cp.get("facts") or [])) + " 条结构化事实，当前节点 " +
-               str(ts["current_node"]) + "。为保护不可变快照，默认不重复建树；如需重新盘点请用 /init --force。")
+        msg = tr(lang, "init_idempotent", ts=str(cp["init_baseline"].get("ts")),
+                 nodes=str(ts["key_node_count"]), facts=str(len(cp.get("facts") or [])),
+                 cur=str(ts["current_node"]))
         trace.add(tid, seq, "init_idempotent", "已有初始化基线，跳过重复建树")
         k.convo.append("manager", "manager_reply", msg, {"seq": seq, "turn_id": tid},
                        origin="manager_online_reply", inbox_seq=seq, reply_to=seq,
@@ -158,7 +160,8 @@ def run_init(k, rec, force=False):
     criteria = (k.cfg.get("direction_tree", {}) or {}).get("key_node_criteria") or []
     prompt = INIT_PROMPT.format(now=now_iso(), project=project,
                                 criteria="、".join(str(c) for c in criteria),
-                                max_nodes=MAX_INIT_NODES)
+                                max_nodes=MAX_INIT_NODES,
+                                language=tr(lang, "llm_language"))
     messages = [{"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": "【/init 本地盘点材料】\n" + "\n".join(materials) + "\n\n" + prompt}]
     plan = None
@@ -179,8 +182,8 @@ def run_init(k, rec, force=False):
         k.store.atomic_write(k.store.path("init_last_raw.txt"), clip(raw, 6000))
         k.store.audit("init_ds1214_error", seq=seq, turn_id=tid, error=clip(last_err, 500),
                       raw_len=len(raw), raw_head=clip(raw, 300), ds_context_written=False)
-        msg = ("已只读盘点 " + str(len(loaded)) + " 份项目文档与 git 历史（" + "、".join(loaded) +
-               "），但 DS1214 初始化方案生成失败，未改写方向树：" + clip(last_err, 200) + "。可重试 /init。")
+        msg = tr(lang, "init_error", files=len(loaded), names="、".join(loaded),
+                 error=clip(last_err, 200))
         trace.add(tid, seq, "init_error", msg, ok=False)
         k.convo.append("manager", "manager_reply", msg, {"seq": seq, "turn_id": tid},
                        origin="manager_online_reply", inbox_seq=seq, reply_to=seq,
@@ -263,20 +266,19 @@ def run_init(k, rec, force=False):
 
     cur_node = added_nodes[-1]["node_id"] if added_nodes else p["current_node"]
     rollback = added_nodes[-1]["parent_node_id"] if added_nodes else (p.get("rollback_point") or p["root_node"])
-    lines = ["已完成 /init 基线构建：只读盘点 " + str(len(loaded)) + " 份本地文档与 git 历史，写入 " +
-             str(len(added_facts)) + " 条结构化事实，新增 " + str(len(added_nodes)) +
-             " 个初始节点（按阶段串联，均待你确认；当前节点已对齐至 " + str(cur_node) +
-             "，回滚点 " + str(rollback) +
-             "，未开互斥方向枝、未派发 Codex、未写 DS 上下文）。"]
+    sep = "；" if lang == "zh" else "; "
+    lines = [tr(lang, "init_done", files=len(loaded), facts=len(added_facts),
+                nodes=len(added_nodes), cur=cur_node, rollback=rollback)]
     if summary:
-        lines.append("项目基线：" + summary)
+        lines.append(tr(lang, "init_summary", summary=summary))
     if added_nodes:
-        lines.append("新增节点：" + "；".join(
-            a["node_id"] + "（" + a["reason"][:60] + "）" for a in added_nodes))
+        lines.append(tr(lang, "init_nodes", nodes=sep.join(
+            a["node_id"] + " (" + a["reason"][:60] + ")" if lang == "en"
+            else a["node_id"] + "（" + a["reason"][:60] + "）" for a in added_nodes)))
     if questions:
-        lines.append("待你确认：" + "；".join(questions))
+        lines.append(tr(lang, "init_questions", questions=sep.join(questions)))
     if not added_nodes:
-        lines.append("未新增节点：现有材料尚不足以判定新的基线阶段节点。")
+        lines.append(tr(lang, "init_no_nodes"))
     msg = "\n".join(lines)
     k.convo.append("manager", "manager_reply", msg, {"seq": seq, "turn_id": tid,
                                                      "init_baseline": cp["init_baseline"]},
