@@ -10,6 +10,8 @@ A helper that watches over Codex during long work sessions. You set the directio
 
 A sleeping person still needs a clear-eyed shift manager. Codex can work all night. Choices about direction and quality belong to the human side. CodexManager takes that shift. It follows your chosen path, saves each step, and prepares a short briefing for the morning. You sleep well and wake up informed.
 
+**Why use this with `/Plan`?** Each model has its own strengths and habits. Some cost little; some are strong. DeepSeek thinks fast and reaches a sharp judgment. GPT keeps checking small details, hashes, and smoke tests. Codex `/Plan` works best when a task splits into one clear table and ends in one delivery. Our work often splits into branches. The length shifts with each result, and the scope bends as we learn. That work needs a manager across the whole project cycle: who sets the next phase, saves a snapshot before a turn, pauses a branch, and brings you the choice when it matters. `/Plan` plans one version. CodexManager runs the cycle.
+
 ## Our SWE philosophy
 
 Separate the brain, the table, and the hands. People act as the brain: they set direction and define what counts as done. A separate model acts as the table: it chooses the next step inside the limits you set. Codex acts as the hands: it carries out the work. Each direction change saves a copy of the earlier state, and each action leaves a visible record. Progress follows what you agreed to accept, and your attention goes to the choices that matter.
