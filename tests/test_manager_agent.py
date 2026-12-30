@@ -736,6 +736,29 @@ class TestOnlineTurnAndQueue(TestBase):
         audit_events = [a.get("event") for a in self.k.store.read_jsonl(self.k.store.path("audit.jsonl"))]
         self.assertIn("force_dispatch_override", audit_events)
 
+    def test_online_advance_shows_codex_result_in_reply(self):
+        out = self.base / "dispatched/20261230_000000_1.result.txt"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.with_name("20261230_000000_1.last_message.txt").write_text(
+            "MANAGER_DISPATCH_OK\n退出码：0\n验收通过", encoding="utf-8")
+        self.dispatch_result = {
+            "mode": "new", "codex_exit": 0, "network_error": None,
+            "output_file": str(out),
+            "tail": "OpenAI Codex v0.180.0\n[codex last message]\n...(已截断)",
+        }
+        self.decision = {**base_decision(decision="advance",
+                                        next_instruction="运行 print('MANAGER_DISPATCH_OK')"),
+                         "reply": "收到，我现在安排 Codex 新建一个独立会话执行。"}
+        self.k.inbox.enqueue("请指挥 Codex 新建一个会话运行 print('MANAGER_DISPATCH_OK')")
+        res = self.k.drain_inbox()
+        self.assertEqual(res["processed"], [1])
+        self.assertEqual(self.dispatch_flags, [True])
+        tail = self.k.convo.all()[-1]
+        self.assertIn("Codex 已完成（new 会话，exit=0）", tail["text"])
+        self.assertIn("MANAGER_DISPATCH_OK", tail["text"])
+        self.assertNotIn("OpenAI Codex v0.180.0", tail["text"])
+        self.assertTrue(self.context_written())
+
     def test_dialog_render_steps_and_queue_actions(self):
         from input_server import _dialog_blocks, render_input_page, make_handler
         from action_trace import ActionTrace

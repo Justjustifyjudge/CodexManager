@@ -10,6 +10,7 @@
     独立新 Codex 会话；绝不 kill、不触碰现有 Codex 进程，A3 红线依旧硬拦。
 """
 import json
+from pathlib import Path
 
 from action_trace import ActionTrace
 from codex_activity import probe_codex_activity
@@ -262,9 +263,22 @@ def run_online_turn(k, rec, force=False):
                       "output_file": result.get("output_file")},
               ds_context_written=True)
 
+    tail = str(result.get("tail") or "").strip()
+    marker = "[codex last message]"
+    if marker in tail:
+        tail = tail.split(marker, 1)[1].strip()
+    out_file = str(result.get("output_file") or "")
+    if out_file.endswith(".result.txt"):
+        last_msg = Path(out_file[:-len(".result.txt")] + ".last_message.txt")
+        if last_msg.exists():
+            tail = last_msg.read_text(encoding="utf-8", errors="replace").strip()
+    output_preview = clip(" ".join(tail.split()), 420) or ("-" if lang == "zh" else "none")
+    result_line = tr(lang, "dispatch_result", mode=str(result.get("mode") or "new"),
+                     code=str(result.get("codex_exit")), output=output_preview)
     msg = reply or ("已派发 Codex（" + str(result.get("mode")) + "，exit=" +
                     str(result.get("codex_exit")) + "）：" + clip(instruction, 300) +
                     "｜理由：" + decision["reason"])
+    msg = msg + "\n\n" + result_line
     k.convo.append("manager", "manager_reply", msg, {"seq": seq, "turn_id": turn_id,
                                                      "codex_exit": result.get("codex_exit"),
                                                      "force": bool(force)},
