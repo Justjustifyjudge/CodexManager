@@ -23,7 +23,7 @@
 环境要求：Python 3.10+、[Codex CLI](https://github.com/openai/codex)，以及一个 OpenAI 兼容的 chat-completions 接口作为裁判 LLM。
 
 ```bash
-git clone <本仓库地址>
+git clone https://github.com/Justjustifyjudge/CodexManager.git
 cd CodexManager
 cp config.example.json config.json
 # 编辑 config.json：填写 ds1214.url、ds1214.api_key、ds1214.model 与工作区路径
@@ -38,7 +38,7 @@ python -m unittest discover -s tests -p "test_*.py"
 打开 `http://127.0.0.1:8792/` 与 Manager 对话，或访问 `http://127.0.0.1:8792/dashboard/tree.html` 查看方向树。如需远程访问，建议通过 SSH 端口转发而非直接监听公网：
 
 ```bash
-ssh -N -L 127.0.0.1:8792:127.0.0.1:8792 <你的服务器>
+ssh -N -L 127.0.0.1:8792:127.0.0.1:8792 user@example.com
 ```
 
 使用 `./stop.sh` 停止两个服务。
@@ -88,4 +88,4 @@ input_server.py (127.0.0.1, token) --入队--> inbox/*.jsonl
 
 ## 许可证
 
-发布前请在此处补充你选择的开源许可证。
+本项目基于 [MIT 许可证](LICENSE) 开源。

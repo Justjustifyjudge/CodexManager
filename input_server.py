@@ -435,7 +435,7 @@ body.chat-page .nav a.active{background:var(--accent-soft);color:var(--accent);f
     <input type="text" id="text" placeholder="输入方向指令或命令，回车即入队…" autocomplete="off" required>
     <button class="btn primary" type="submit">发送</button></form>
   <div class="chat-composer-row">
-    <input class="input" style="max-width:420px" type="text" id="overrides" placeholder="可选覆盖键：branch:b_b_method,autonomy:*.exploration">
+    <input class="input" style="max-width:420px" type="text" id="overrides" placeholder="可选覆盖键：branch:b_feature_x,autonomy:*.exploration">
     <span class="chat-composer-hint">/override &lt;方向&gt; · /confirm &lt;id&gt; · /rollback &lt;node&gt; · /presence online|offline · /pause · /resume · /cycle</span>
   </div>
 </div></div>

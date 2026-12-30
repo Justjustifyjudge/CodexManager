@@ -23,7 +23,7 @@ A lightweight, self-hosted supervision layer for long-running Codex sessions. Th
 Requirements: Python 3.10+, [Codex CLI](https://github.com/openai/codex), and an OpenAI-compatible chat-completions endpoint for the judge LLM.
 
 ```bash
-git clone <this-repo>
+git clone https://github.com/Justjustifyjudge/CodexManager.git
 cd CodexManager
 cp config.example.json config.json
 # Edit config.json: set ds1214.url, ds1214.api_key, ds1214.model, and workspace paths
@@ -38,7 +38,7 @@ python -m unittest discover -s tests -p "test_*.py"
 Open `http://127.0.0.1:8792/` to talk with Manager, or `http://127.0.0.1:8792/dashboard/tree.html` for the direction tree. To expose the UI remotely, forward it over SSH rather than binding to a public interface:
 
 ```bash
-ssh -N -L 127.0.0.1:8792:127.0.0.1:8792 <your-host>
+ssh -N -L 127.0.0.1:8792:127.0.0.1:8792 user@example.com
 ```
 
 Stop both services with `./stop.sh`.
@@ -88,4 +88,4 @@ input_server.py (127.0.0.1, token) --enqueue--> inbox/*.jsonl
 
 ## License
 
-Add your preferred license here before publishing.
+Released under the [MIT License](LICENSE).
