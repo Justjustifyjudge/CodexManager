@@ -106,7 +106,7 @@ def lightweight_status(queue, lang="zh"):
             "codex_resident": ca.get("resident_process_count", 0),
         }
     except Exception:
-        return {"project": "TaCo", "presence": "online", "pending_messages": 0,
+        return {"project": "DemoProject", "presence": "online", "pending_messages": 0,
                 "last_skip_label": "-", "codex_model_working": False}
 
 
@@ -857,7 +857,7 @@ def make_handler(queue, token, wake_cmd=None, poll_ms=1500):
     return Handler
 
 
-def start_input_server(base=None, host="127.0.0.1", port=17892, wake_cmd="default", poll_ms=1500):
+def start_input_server(base=None, host="127.0.0.1", port=8792, wake_cmd="default", poll_ms=1500):
     base = Path(base or BASE).resolve()
     store = Store(base, verbose=False)
     queue = MessageQueue(store)
@@ -873,7 +873,7 @@ def main():
     ib = cfg.get("input_box", {}) or {}
     hc = cfg.get("human_channel", {}) or {}
     host = ib.get("host", hc.get("ui_host", "127.0.0.1"))
-    port = int(ib.get("port", hc.get("ui_port", 17892)))
+    port = int(ib.get("port", hc.get("ui_port", 8792)))
     poll_ms = int(float(ib.get("poll_seconds", 1.5)) * 1000)
     srv = start_input_server(host=host, port=port, poll_ms=poll_ms)
     try:
