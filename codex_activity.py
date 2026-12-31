@@ -103,7 +103,7 @@ def probe_codex_activity(cfg=None, state=None):
     idle_processes = []
 
     # 1) 会话 JSONL：未闭合 turn + 近期写入
-    sessions = Path(cc.get("sessions_dir") or "/root/.codex/sessions")
+    sessions = Path(cc.get("sessions_dir") or "./.codex/sessions")
     if sessions.exists():
         cands = []
         try:

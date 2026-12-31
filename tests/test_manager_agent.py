@@ -647,7 +647,7 @@ class TestCodexActivityProbe(unittest.TestCase):
         from codex_activity import _is_codex_cli
         self.assertTrue(_is_codex_cli("codex --yolo"))
         self.assertTrue(_is_codex_cli("/usr/local/bin/codex exec -C /workspace -"))
-        self.assertTrue(_is_codex_cli("/root/.nvm/.../vendor/x86_64/bin/codex --yolo"))
+        self.assertTrue(_is_codex_cli("/opt/node/lib/node_modules/@openai/codex/vendor/x86_64/bin/codex --yolo"))
         self.assertFalse(_is_codex_cli("bash -c ps -eo args | grep codex"))
         self.assertFalse(_is_codex_cli("python3 codex_activity.py"))
         self.assertFalse(_is_codex_cli("codex app-server --listen unix://"))
