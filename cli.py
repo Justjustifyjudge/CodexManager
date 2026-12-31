@@ -37,6 +37,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="只做观测/编译/判定，不派发、不写上下文、不切枝")
     ap.add_argument("--input-box", action="store_true", help="仅启动轻量在线输入框（不加载内核、不绘制看板）")
     ap.add_argument("--drain-inbox", action="store_true", help="短命唤醒：按 seq 消费输入消息队列并重绘看板")
+    ap.add_argument("--drain-interventions", action="store_true", help="短命唤醒：消费人对具体 Codex 会话的直接介入队列")
     ap.add_argument("--force-seq", type=int, default=None, help="配合 --drain-inbox：仅强制消费指定 seq（需 force=True）")
     ap.add_argument("--render-dashboard", action="store_true", help="Manager 绘制静态 dashboard.html")
     ap.add_argument("--backfill-conversation", action="store_true", help="把既有队列/人机/审计记录回填到会话时间线")
@@ -228,6 +229,39 @@ def main():
             res = k.drain_inbox(allow_cycle=True, force_seq=args.force_seq)
             out = k.render_dashboard()
             return dump({"drain": res, "dashboard_html": out["html"]["html_path"]})
+        if args.drain_interventions:
+            from action_trace import ActionTrace
+            from i18n import t as tr
+            trace = ActionTrace(k.store)
+
+            def handle_intervention(rec):
+                seq = int(rec["seq"])
+                sid = str(rec["session_id"])
+                lang = rec.get("lang") or "zh"
+                tid = "iv_" + now_iso().replace(":", "").replace("+", "_") + "_" + str(seq)
+                trace.add(tid, seq, "human_intervene",
+                          ("人对会话 " + sid[:8] + " 直接介入：" + clip(rec["text"], 300)),
+                          result={"session_id": sid, "text": rec["text"]}, ds_context_written=False)
+                res = k.intervene_codex_session(sid, rec["text"])
+                body = res.get("last_message") or res.get("tail") or res.get("error") or ""
+                if res.get("a3_block"):
+                    msg = tr(lang, "intervene_blocked", reason=str(res.get("error") or ""))
+                elif res.get("error"):
+                    msg = tr(lang, "intervene_failed", error=str(res.get("error") or ""))
+                else:
+                    msg = tr(lang, "intervene_done", sid=sid[:8], code=str(res.get("codex_exit"))) + "\n\n" + body
+                trace.add(tid, seq, "human_intervene_result",
+                          tr(lang, "intervene_trace", sid=sid[:8], code=str(res.get("codex_exit"))),
+                          result={"session_id": sid, "codex_exit": res.get("codex_exit"),
+                                  "output_file": res.get("output_file")},
+                          ok=bool(res.get("ok")), ds_context_written=False)
+                k.progress.record("human_intervene", session_id=sid,
+                                  codex_exit=res.get("codex_exit"))
+                k.progress.derive_dashboard(k.state(), k.guard_watch())
+                return {"ok": bool(res.get("ok")), "text": msg, "turn_id": tid,
+                        "codex_exit": res.get("codex_exit"), "already_replied": False}
+
+            return dump(k.inbox.drain_interventions(handle_intervention))
         k.render_dashboard()
         res = k.cycle(dry_run=args.dry_run)
         dump(res)

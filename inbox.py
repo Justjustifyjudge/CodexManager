@@ -24,6 +24,7 @@ class MessageQueue:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.messages_path = self.dir / "messages.jsonl"
         self.replies_path = self.dir / "replies.jsonl"
+        self.interventions_path = self.dir / "interventions.jsonl"
         self.lock_path = Path(lock_path) if lock_path else store.path("inbox.lock")
         self.convo = ConversationLog(store)
 
@@ -221,6 +222,56 @@ class MessageQueue:
             self.store.audit("inbox_drained", seqs=processed, count=len(processed),
                              queued=queued, ds_context_written=False)
         return {"ok": True, "processed": processed, "queued": queued, "count": len(processed)}
+
+    # ---------- 人对具体 Codex 会话的直接介入队列 ----------
+    def interventions(self):
+        return self.store.read_jsonl(self.interventions_path)
+
+    def enqueue_intervention(self, session_id, text, lang="zh"):
+        sid = str(session_id or "").strip().lower()
+        body = clip(str(text or "").strip(), 20000)
+        if not sid or not body:
+            return {"ok": False, "error": "empty_text_or_session"}
+        with self.locked(wait=True):
+            rows = self.interventions()
+            seq = max([int(r.get("seq", 0)) for r in rows] or [0]) + 1
+            rec = {"seq": seq, "ts": now_iso(), "session_id": sid,
+                   "text": redact(body), "lang": lang_of(lang), "state": "pending"}
+            self.store.append_jsonl(self.interventions_path, rec)
+            self.store.audit("intervention_enqueued", seq=seq, session_id=sid,
+                             ds_context_written=False)
+            return {"ok": True, "record": rec}
+
+    def pending_interventions(self):
+        return [r for r in self.interventions() if r.get("state") == "pending"]
+
+    def drain_interventions(self, handler):
+        processed = []
+        with self.locked(wait=True):
+            for rec in self.pending_interventions():
+                try:
+                    out = handler(rec)
+                    ok = bool(out.get("ok", True)) if isinstance(out, dict) else True
+                except Exception as e:
+                    out = {"ok": False, "error": redact(str(e))[:300]}
+                    ok = False
+                self.convo.append("manager" if ok else "system", "manager_intervene",
+                                  out.get("text", "") if isinstance(out, dict) else str(out or ""),
+                                  {"seq": rec["seq"], "session_id": rec["session_id"],
+                                   "codex_exit": out.get("codex_exit") if isinstance(out, dict) else None},
+                                  origin="manager_intervene", inbox_seq=rec["seq"],
+                                  reply_to=rec["seq"], turn_id=out.get("turn_id") if isinstance(out, dict) else None,
+                                  backfilled=False)
+                rows = self.interventions()
+                for r in rows:
+                    if int(r.get("seq", 0)) == int(rec["seq"]):
+                        r["state"] = "done" if ok else "error"
+                        r["updated_at"] = now_iso()
+                self.store.atomic_write(self.interventions_path,
+                                        "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) +
+                                        ("\n" if rows else ""))
+                processed.append(rec["seq"])
+        return {"ok": True, "processed": processed}
 
     def stats(self):
         msgs = self.messages()

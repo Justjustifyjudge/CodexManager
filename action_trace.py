@@ -37,7 +37,7 @@ class ActionTrace:
 
     def add(self, turn_id, inbox_seq, action, summary, tool=None, args=None,
             result=None, ok=True, ds_context_written=False, detail=None):
-        summary = clip(redact(str(summary or "")), 1200)
+        summary = clip(redact(str(summary or "")), 50000)
         if not summary:
             return None
         with short_lock(self.lock_path, timeout=8):

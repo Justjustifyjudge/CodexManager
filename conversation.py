@@ -19,6 +19,8 @@ from pathlib import Path
 
 from store import clip, now_iso, redact, short_lock
 
+MAX_TEXT_CHARS = 200000  # DS1214 / Codex 长回复在前端完整展示，不做内容截断
+
 AUDIT_EVENT_LABELS = {
     "skip_codex_running": ("system", "Codex 正在运行，本轮跳过（未写 DS 上下文）"),
     "skip_human_pause": ("system", "人工暂停中，本轮跳过"),
@@ -56,7 +58,7 @@ class ConversationLog:
 
     def append(self, role, kind, text, detail=None, origin=None,
                inbox_seq=None, reply_to=None, backfilled=False, turn_id=None):
-        text = clip(redact(str(text or "")), 4000)
+        text = clip(redact(str(text or "")), MAX_TEXT_CHARS)
         if not text:
             return None
         with short_lock(self.lock_path, timeout=8):
@@ -157,7 +159,7 @@ class ConversationLog:
         for i, (ts, _ord, role, kind, text, detail, origin, inbox_seq, reply_to) in enumerate(events, 1):
             rec = {
                 "seq": i, "ts": ts or now_iso(), "role": role,
-                "kind": kind, "text": clip(redact(text), 4000), "detail": detail,
+                "kind": kind, "text": clip(redact(text), MAX_TEXT_CHARS), "detail": detail,
                 "origin": origin, "inbox_seq": inbox_seq, "reply_to": reply_to,
                 "backfilled": True, "turn_id": None,
             }

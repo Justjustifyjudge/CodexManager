@@ -47,7 +47,7 @@ def _extract_reply(raw_text, fallback):
             obj = json.loads(s[a:b + 1])
             rep = str(obj.get("reply") or "").strip()
             if rep:
-                return clip(rep, 2000)
+                return clip(rep, 100000)
     except Exception:
         pass
     return fallback
@@ -211,7 +211,7 @@ def run_online_turn(k, rec, force=False):
 
     # advance：在线派发始终使用独立新会话，避免与正在工作的 Codex 争用 resume session
     instruction = decision["next_instruction"]
-    trace.add(turn_id, seq, "codex_dispatch_prepare", tr(lang, "trace_prepare", instruction=clip(instruction, 300)),
+    trace.add(turn_id, seq, "codex_dispatch_prepare", tr(lang, "trace_prepare", instruction=instruction),
               result={"mode": "new", "force": bool(force), "busy": busy})
     result = k.dispatch_to_codex(instruction, [], force_new=True)
     k.store.append_jsonl(k.ledger_path, {"ts": now_iso(), "event": "online_dispatch_result",
@@ -258,9 +258,10 @@ def run_online_turn(k, rec, force=False):
                   instruction=clip(instruction, 300))
     trace.add(turn_id, seq, "codex_dispatch", tr(lang, "trace_dispatch",
               mode=result.get("mode", "new"), code=str(result.get("codex_exit")),
-              instruction=clip(instruction, 300)),
+              instruction=instruction),
               result={"mode": result.get("mode"), "codex_exit": result.get("codex_exit"),
-                      "output_file": result.get("output_file")},
+                      "output_file": result.get("output_file"),
+                      "session_id": result.get("session_id")},
               ds_context_written=True)
 
     tail = str(result.get("tail") or "").strip()
@@ -272,7 +273,7 @@ def run_online_turn(k, rec, force=False):
         last_msg = Path(out_file[:-len(".result.txt")] + ".last_message.txt")
         if last_msg.exists():
             tail = last_msg.read_text(encoding="utf-8", errors="replace").strip()
-    output_preview = clip(" ".join(tail.split()), 420) or ("-" if lang == "zh" else "none")
+    output_preview = clip(" ".join(tail.split()), 20000) or ("-" if lang == "zh" else "none")
     result_line = tr(lang, "dispatch_result", mode=str(result.get("mode") or "new"),
                      code=str(result.get("codex_exit")), output=output_preview)
     msg = reply or ("已派发 Codex（" + str(result.get("mode")) + "，exit=" +

@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import threading
+import urllib.parse
 import unittest
 from pathlib import Path
 
@@ -947,8 +948,8 @@ class TestI18N(TestBase):
         self.assertIn("Conversation with Manager", en)
         self.assertIn("Hide system audits", en)
         self.assertIn("Force submit", en)
-        self.assertIn('href="/?lang=zh"', en)
-        self.assertIn('href="/?lang=en"', en)
+        self.assertIn('href="/?mode=manager&lang=zh"', en)
+        self.assertIn('href="/?mode=manager&lang=en"', en)
         self.assertNotIn("与 Manager 对话", en)
         self.assertNotIn("__T_", en)
         zh = render_input_page("tok", lang="zh")
@@ -1021,6 +1022,87 @@ class TestI18N(TestBase):
                          headers={"Content-Type": "application/x-www-form-urlencoded"})
             self.assertEqual(json.loads(conn.getresponse().read().decode("utf-8"))["ok"], True)
             self.assertEqual(self.k.inbox.messages()[-1]["lang"], "en")
+        finally:
+            srv.shutdown()
+
+
+class TestRichDisplayAndIntervention(TestBase):
+    """v14：Markdown/公式渲染、DS 内容不截断、人对具体 Codex 会话直接介入。"""
+
+    def test_markdown_math_assets_and_rich_cards(self):
+        from input_server import render_input_page, _md_math_js, _steps_html, _intervene_box_html
+        js = _md_math_js()
+        self.assertIn("global.renderRich = renderRich", js)
+        self.assertIn("Math/MathML", js)
+        sid = "01a2c760-f180-7e80-8ad1-64937ac4cd35"
+        rows = [{"seq": 1, "ts": "2026-12-31T11:00:00+08:00", "turn_id": "t1",
+                 "action": "codex_dispatch", "summary": "完整派发指令 " + "A" * 3000,
+                 "result": {"mode": "new", "session_id": sid, "instruction": "B" * 3000},
+                 "ok": True}]
+        steps = _steps_html(rows, "zh")
+        self.assertIn("A" * 3000, steps)
+        self.assertIn("B" * 3000, steps)
+        self.assertIn('data-session="' + sid + '"', steps)
+        self.assertIn("data-intervene-form", _intervene_box_html(sid, "en"))
+        page = render_input_page("tok", lang="zh", initial_items=[
+            {"seq": 1, "ts": "2026-12-31T11:00:00+08:00", "role": "manager",
+             "origin": "manager_online_reply", "text": "# 标题\n\n$E=mc^2$"}
+        ], initial_trace=rows)
+        self.assertIn("data-rich=\"1\"", page)
+        self.assertIn("global.renderRich = renderRich", page)
+        self.assertNotIn(".slice(0,2500)", page)
+        self.assertNotIn("[:2500]", page)
+
+    def test_long_ds_reply_not_truncated(self):
+        from action_trace import ActionTrace
+        long_reply = "【长回复】\n" + ("这是完整的 DS1214 判断内容，包含公式 $a^2+b^2=c^2$。\n" * 120)
+        self.decision = {**base_decision(decision="hold", next_instruction=""), "reply": long_reply}
+        self.k.inbox.enqueue("请做一次完整汇报")
+        self.k.drain_inbox()
+        tail = self.k.convo.all()[-1]
+        self.assertEqual(tail["text"], long_reply.strip())
+        self.assertGreater(len(tail["text"]), 2000)
+        self.assertNotIn("已截断", tail["text"])
+        rows = ActionTrace(self.k.store).all()
+        self.assertTrue(all("已截断" not in str(r.get("summary")) for r in rows))
+
+    def test_session_id_extraction_and_intervention_redline(self):
+        from kernel import extract_session_id
+        sid = "01a2c760-f180-7e80-8ad1-64937ac4cd35"
+        self.assertEqual(extract_session_id("session id: " + sid + "\ntokens used 5837"), sid)
+        self.assertIsNone(extract_session_id("no session here"))
+        self.cfg["autonomy"]["a3_redlines"] = ["rm -rf", "kill"]
+        blocked = self.k.intervene_codex_session(sid, "rm -rf ./data")
+        self.assertTrue(blocked.get("a3_block"))
+        self.assertFalse(blocked.get("ok"))
+        bad = self.k.intervene_codex_session("not-a-session", "hello")
+        self.assertEqual(bad.get("error"), "invalid_session_id")
+
+    def test_intervention_api_and_drain(self):
+        from input_server import make_handler
+        sid = "01a2c760-f180-7e80-8ad1-64937ac4cd35"
+        srv = HTTPServer(("127.0.0.1", 0), make_handler(self.k.inbox, "tok", wake_cmd=None))
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            port = srv.server_address[1]
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("POST", "/api/intervene",
+                         body=urllib.parse.urlencode({"token": "tok", "session_id": sid,
+                                                      "text": "请只回报当前分支名"}),
+                         headers={"Content-Type": "application/x-www-form-urlencoded"})
+            res = json.loads(conn.getresponse().read().decode("utf-8"))
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["session_id"], sid)
+            calls = []
+            self.k.intervene_codex_session = lambda s, t: calls.append((s, t)) or {
+                "ok": True, "codex_exit": 0, "text": "会话介入完成：main", "turn_id": "iv_1"}
+            drained = self.k.inbox.drain_interventions(lambda rec: self.k.intervene_codex_session(rec["session_id"], rec["text"]))
+            self.assertEqual(drained["processed"], [1])
+            self.assertEqual(calls, [(sid, "请只回报当前分支名")])
+            tail = self.k.convo.all()[-1]
+            self.assertEqual(tail["origin"], "manager_intervene")
+            self.assertIn("会话介入完成", tail["text"])
         finally:
             srv.shutdown()
 

@@ -23,6 +23,12 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
+
+
+def extract_session_id(text):
+    """从 Codex exec 输出中提取 session id（供人对具体会话直接介入）。"""
+    m = re.search(r"session\s+id:\s*([0-9a-fA-F-]{8,})", str(text or ""))
+    return m.group(1).strip().lower() if m else None
 sys.path.insert(0, str(BASE))
 
 from store import Store, clip, now_iso, parse_iso, redact, try_lock, short_lock
@@ -476,10 +482,13 @@ class ManagerKernel:
         try:
             if session_id:
                 rc, tail = run_cmd(base + ["resume", session_id, "-"], "resume")
-                result = {"mode": "resume", "session_id": session_id, "codex_exit": rc, "output_file": str(out_file)}
+                found = extract_session_id(tail)
+                result = {"mode": "resume", "session_id": found or session_id,
+                          "codex_exit": rc, "output_file": str(out_file)}
             else:
                 rc, tail = run_cmd(base + ["-C", cwd, "-"], "new")
-                result = {"mode": "new", "codex_exit": rc, "output_file": str(out_file)}
+                result = {"mode": "new", "session_id": extract_session_id(tail),
+                          "codex_exit": rc, "output_file": str(out_file)}
             result["tail"] = clip(tail, 800)
             result["network_error"] = find_network_error(tail, self.cfg) if (self.cfg.get("network_error") or {}).get("enabled", True) else None
             return result
@@ -487,6 +496,62 @@ class ManagerKernel:
             return {"mode": "resume" if session_id else "new", "codex_exit": -2, "error": "timeout"}
         except Exception as e:
             return {"mode": "resume" if session_id else "new", "codex_exit": -1, "error": redact(str(e))[:300]}
+
+    def intervene_codex_session(self, session_id, text):
+        """人对指定 Codex 会话的直接介入：A3 红线仍硬拦；不写 DS 上下文、不触碰其他进程。"""
+        sid = str(session_id or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f-]{8,}", sid):
+            return {"ok": False, "error": "invalid_session_id", "codex_exit": -1}
+        instruction = clip(str(text or "").strip(), 20000)
+        if not instruction:
+            return {"ok": False, "error": "empty_text", "codex_exit": -1}
+        redlines = (self.cfg.get("autonomy") or {}).get("a3_redlines") or []
+        hit = next((str(r) for r in redlines if r and str(r).lower() in instruction.lower()), None)
+        if hit:
+            return {"ok": False, "error": "a3_redline:" + hit, "a3_block": True, "codex_exit": -1}
+        act = probe_codex_activity(self.cfg, self.state())
+        if any(str(o.get("session", "")).startswith(sid[:8]) for o in (act.get("open_turns") or [])):
+            return {"ok": False, "error": "session_busy", "codex_exit": -1}
+        cc = self.cfg["codex"]
+        ep = self.cfg.get("execution_profile", {})
+        cwd = ep.get("cwd") or cc.get("cwd") or "./workspace"
+        bin_path = cc.get("bin", "codex")
+        env = self.build_codex_env()
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + str(os.getpid())
+        self.dispatch_dir.mkdir(parents=True, exist_ok=True)
+        prompt_file = self.dispatch_dir / f"intervene_{sid[:8]}_{stamp}.prompt.md"
+        out_file = self.dispatch_dir / f"intervene_{sid[:8]}_{stamp}.result.txt"
+        last_msg_file = self.dispatch_dir / f"intervene_{sid[:8]}_{stamp}.last_message.txt"
+        prompt_file.write_text(instruction, encoding="utf-8")
+        base = [bin_path, "exec", "--skip-git-repo-check", "--output-last-message", str(last_msg_file)]
+        sandbox = ep.get("sandbox") or cc.get("sandbox", "danger-full-access")
+        if sandbox == "danger-full-access":
+            base.append("--dangerously-bypass-approvals-and-sandbox")
+        elif sandbox == "workspace-write":
+            base.append("--approve-for-me")
+        else:
+            base += ["-s", "read-only"]
+        cmd = base + ["resume", sid, "-"]
+        self.store.audit("codex_human_intervene", mode="intervene_resume", session_id=sid,
+                         cwd=cwd, prompt_file=str(prompt_file), ds_context_written=False)
+        try:
+            proc = subprocess.run(cmd, input=instruction, capture_output=True, text=True,
+                                  cwd=cwd, env=env,
+                                  timeout=int(ep.get("timeout_seconds") or cc.get("timeout_seconds", 3600)))
+            last_msg = last_msg_file.read_text(encoding="utf-8", errors="replace").strip() if last_msg_file.exists() else ""
+            tail = ((proc.stdout or "")[-6000:] + "\n" + (proc.stderr or "")[-2000:] +
+                    ("\n[codex last message]\n" + last_msg if last_msg else ""))
+            out_file.write_text(tail, encoding="utf-8")
+            return {"ok": proc.returncode == 0, "mode": "intervene_resume", "session_id": sid,
+                    "codex_exit": proc.returncode, "output_file": str(out_file),
+                    "last_message": clip(last_msg, 20000), "tail": clip(tail, 20000),
+                    "network_error": find_network_error(tail, self.cfg)
+                    if (self.cfg.get("network_error") or {}).get("enabled", True) else None}
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "mode": "intervene_resume", "session_id": sid, "codex_exit": -2, "error": "timeout"}
+        except Exception as e:
+            return {"ok": False, "mode": "intervene_resume", "session_id": sid,
+                    "codex_exit": -1, "error": redact(str(e))[:300]}
 
     def enter_network_pause(self, state, evidence):
         now_dt = datetime.now().astimezone()
