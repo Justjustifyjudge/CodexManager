@@ -16,6 +16,7 @@ import os
 import secrets
 import subprocess
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -69,8 +70,27 @@ def get_token():
     return tok
 
 
+_ACTIVITY_CACHE = {"ts": 0.0, "data": None}
+
+
+def live_codex_activity(cfg, ttl=3.0):
+    """3 秒内复用一次真活跃探测，避免每秒轮询带来重复 /proc 与会话扫描。"""
+    now = time.monotonic()
+    cached = _ACTIVITY_CACHE.get("data")
+    if cached is not None and now - float(_ACTIVITY_CACHE.get("ts") or 0) < ttl:
+        return cached
+    try:
+        from codex_activity import probe_codex_activity
+        data = probe_codex_activity(cfg)
+    except Exception:
+        data = {"busy": False, "reasons": [], "resident_process_count": 0}
+    _ACTIVITY_CACHE["ts"] = now
+    _ACTIVITY_CACHE["data"] = data
+    return data
+
+
 def lightweight_status(queue, lang="zh"):
-    """只读若干小 JSON，零内核加载；失败降级为空状态，不影响输入框。"""
+    """只读若干小 JSON + 实时 Codex 真活跃探测；失败降级，不影响输入框。"""
     store = queue.store
     try:
         st = store.load_json(store.path("state.json"), {}) or {}
@@ -84,7 +104,7 @@ def lightweight_status(queue, lang="zh"):
         pending_q = len([x for x in (questions.get("items") or []) if x.get("state") == "pending"])
         reviews = store.read_jsonl(store.path("direction_tree/pending_review.jsonl"))
         pending_r = len([x for x in reviews if x.get("state") == "pending"])
-        ca = st.get("codex_activity") or {}
+        ca = live_codex_activity(cfg)
         return {
             "project": p.get("project") or project_name,
             "node": p.get("current_node") or "n_000_root",

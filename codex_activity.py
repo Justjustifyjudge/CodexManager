@@ -41,8 +41,14 @@ def _ps_rows():
 
 
 def _is_codex_cli(args):
-    import re
-    return bool(re.search(r"(^|\s|/)codex(\s|$)", args)) and "app-server" not in args
+    """只认可执行文件名就是 codex 的进程，避免把含 codex 字样的 shell 命令误计入。"""
+    s = str(args or "").strip()
+    if not s:
+        return False
+    first = s.split(None, 1)[0]
+    if Path(first).name != "codex":
+        return False
+    return "app-server" not in s
 
 
 def _tail_lines(path, max_bytes=65536):
@@ -97,7 +103,7 @@ def probe_codex_activity(cfg=None, state=None):
     idle_processes = []
 
     # 1) 会话 JSONL：未闭合 turn + 近期写入
-    sessions = Path(cc.get("sessions_dir") or "./.codex/sessions")
+    sessions = Path(cc.get("sessions_dir") or "/root/.codex/sessions")
     if sessions.exists():
         cands = []
         try:

@@ -643,6 +643,15 @@ class TestConversationTimeline(TestBase):
 
 
 class TestCodexActivityProbe(unittest.TestCase):
+    def test_is_codex_cli_ignores_shell_wrappers(self):
+        from codex_activity import _is_codex_cli
+        self.assertTrue(_is_codex_cli("codex --yolo"))
+        self.assertTrue(_is_codex_cli("/usr/local/bin/codex exec -C /workspace -"))
+        self.assertTrue(_is_codex_cli("/root/.nvm/.../vendor/x86_64/bin/codex --yolo"))
+        self.assertFalse(_is_codex_cli("bash -c ps -eo args | grep codex"))
+        self.assertFalse(_is_codex_cli("python3 codex_activity.py"))
+        self.assertFalse(_is_codex_cli("codex app-server --listen unix://"))
+
     def test_open_turn_and_grace_window(self):
         import time
         from codex_activity import probe_codex_activity
@@ -963,6 +972,25 @@ class TestI18N(TestBase):
         self.assertIn("queued", tail["text"])
         self.assertIn("no judge context", tail["text"])
         self.assertNotIn("排队准备递交", tail["text"])
+
+    def test_status_uses_live_codex_activity(self):
+        import input_server
+        import codex_activity
+        orig_probe = codex_activity.probe_codex_activity
+        orig_cache = dict(input_server._ACTIVITY_CACHE)
+        try:
+            input_server._ACTIVITY_CACHE = {"ts": 0.0, "data": None}
+            codex_activity.probe_codex_activity = lambda cfg=None, state=None: {
+                "busy": True, "reasons": ["open_model_turn", "recent_session_write"],
+                "resident_process_count": 1,
+            }
+            st = input_server.lightweight_status(self.k.inbox)
+            self.assertTrue(st["codex_model_working"])
+            self.assertIn("open_model_turn", st["codex_activity_reasons"])
+            self.assertEqual(st["codex_resident"], 1)
+        finally:
+            codex_activity.probe_codex_activity = orig_probe
+            input_server._ACTIVITY_CACHE = orig_cache
 
     def test_status_key_node_count_matches_tree(self):
         from input_server import lightweight_status
