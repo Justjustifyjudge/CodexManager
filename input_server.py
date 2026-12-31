@@ -30,7 +30,6 @@ from conversation import ConversationLog
 from action_trace import ActionTrace
 from i18n import dict_of, lang_of, t as tr
 from store import Store, clip, redact
-from codex_bridge import CodexBridge
 
 TOKEN_PATH = BASE / "ui_token.txt"
 PID_PATH = BASE / "input_server.pid"
@@ -443,7 +442,7 @@ def _codex_blocks(messages, code="zh"):
 
 def render_input_page(token, poll_ms=1500, initial_items=None, initial_offset=0,
                       status=None, initial_trace=None, trace_offset=0, queue_state=None,
-                      lang="zh", mode="manager", bridge=None):
+                      lang="zh"):
     initial_items = initial_items or []
     status = status or {}
     code = lang_of(lang)
@@ -453,24 +452,9 @@ def render_input_page(token, poll_ms=1500, initial_items=None, initial_offset=0,
     queue_json = json.dumps(queue_state or {}, ensure_ascii=False).replace("<", "\\u003c")
     trace_json = json.dumps(initial_trace or [], ensure_ascii=False).replace("<", "\\u003c")
     last_backfilled = bool(initial_items[-1].get("backfilled")) if initial_items else None
-    is_codex = mode == "codex"
-    codex_state = bridge.status() if (is_codex and bridge) else {}
-    codex_thread = str(codex_state.get("active_thread") or "")
-    if is_codex and bridge:
-        msgs = bridge.recent_messages(thread=codex_thread, count=40)
-        thread_html = _codex_blocks(msgs.get("messages", []), code)
-        tf = bridge._thread_file(codex_thread)
-        codex_offset = Path(tf).stat().st_size if tf and Path(tf).exists() else 0
-        codex_banner = (
-            '<div class="callout"><div><strong>Codex 直连会话</strong> · 线程 '
-            '<span class="mono">%s</span> · cwd <span class="mono">%s</span> · '
-            '消息经 <span class="mono">codex queue</span> 进入现有 Codex CLI 上下文窗口（不经 DS1214）</div></div>'
-            % (html.escape(codex_thread[:18]), html.escape(str(codex_state.get("cwd") or "")))
-        )
-    else:
-        thread_html = _dialog_blocks(initial_items, initial_trace or [], queue_state, code)
-        codex_offset = 0
-        codex_banner = ""
+    thread_html = _dialog_blocks(initial_items, initial_trace or [], queue_state, code)
+    codex_offset = 0
+    codex_banner = ""
     template = """<!doctype html><html lang="__LANG_CODE__"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>__T_BRAND__</title><style>__CSS__
@@ -506,7 +490,7 @@ body.chat-page .nav a.active{background:var(--accent-soft);color:var(--accent);f
 <header class="topbar"><div class="topbar-inner">
   <div class="brand"><span class="brand-mark">&gt;</span><span>__T_BRAND__</span>
   <span class="brand-sub">__T_BRAND_SUB__</span></div>
-  <nav class="nav"><a href="/?mode=manager&lang=__LANG_CODE__" class="__MANAGER_NAV_ACTIVE__">__T_NAV_CHAT__</a><a href="/?mode=codex&lang=__LANG_CODE__" class="__CODEX_NAV_ACTIVE__">Codex 会话</a><a href="/dashboard?lang=__LANG_CODE__">__T_NAV_BOARD__</a>
+  <nav class="nav"><a href="/?mode=manager&lang=__LANG_CODE__" class="__MANAGER_NAV_ACTIVE__">__T_NAV_CHAT__</a><a href="/dashboard?lang=__LANG_CODE__">__T_NAV_BOARD__</a>
     <a href="/dashboard/tree.html?lang=__LANG_CODE__">__T_NAV_TREE__</a><a href="/dashboard/activity.html?lang=__LANG_CODE__">__T_NAV_ACTIVITY__</a></nav>
   <div class="topmeta"><span class="lang-switch"><a href="/?mode=__MODE__&lang=zh" class="__LANG_ZH_ACTIVE__">中文</a><a href="/?mode=__MODE__&lang=en" class="__LANG_EN_ACTIVE__">EN</a></span><span class="dot" style="color:var(--ok)"></span>__T_LOW_RESOURCE__</div>
 </div></header>
@@ -555,9 +539,7 @@ const T = __I18N__;
 const LANG = '__LANG_CODE__';
 const TOKEN = __TOKEN__;
 const POLL_MS = __POLL_MS__;
-const MODE = '__MODE__';
-const CODEX_THREAD = __CODEX_THREAD__;
-let codexOffset = __CODEX_OFFSET__;
+const MODE = 'manager';
 let offset = __OFFSET__, traceOffset = __TRACE_OFFSET__;
 let status = __STATUS__, queueState = __QUEUE__;
 const thread = document.getElementById('thread');
@@ -787,17 +769,6 @@ function appendCodexMsg(m){
 }
 async function poll(){
   if(document.hidden)return;
-  if(MODE==='codex'){
-    try{
-      const r=await fetch('/api/codex/stream?thread='+encodeURIComponent(CODEX_THREAD)+'&offset='+codexOffset,{headers:{'X-Token':TOKEN}});
-      if(!r.ok)throw new Error('HTTP '+r.status);
-      const j=await r.json();
-      if(j.ok)for(const m of (j.items||[]))appendCodexMsg(m);
-      if(typeof j.offset==='number')codexOffset=j.offset;
-      failBackoff=POLL_MS;
-    }catch(e){failBackoff=Math.min(8000,POLL_MS*2);}
-    return;
-  }
   try{
     const r=await fetch('/api/conversation?offset='+offset+'&trace_offset='+traceOffset,{headers:{'X-Token':TOKEN}});
     if(!r.ok)throw new Error('HTTP '+r.status);
@@ -862,14 +833,6 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll();});
 thread.addEventListener('scroll',()=>{pinBottom=(thread.scrollHeight-thread.scrollTop-thread.clientHeight<40);if(pinBottom)bottomBtn.style.display='none';});
 bottomBtn.addEventListener('click',()=>{pinBottom=true;thread.scrollTop=thread.scrollHeight;bottomBtn.style.display='none';});
 async function sendText(text,overrides){
-  if(MODE==='codex'){
-    const body=new URLSearchParams({token:TOKEN,text:text,thread:CODEX_THREAD});
-    try{const r=await fetch('/api/codex/send',{method:'POST',body:body});const j=await r.json();
-      if(!j.ok)banner.innerHTML='<div class="callout warn"><div>'+esc('Codex 排队失败：')+esc(j.error||'unknown')+'</div></div>';
-      else banner.innerHTML='<div class="callout"><div>已排入 Codex 会话队列（thread '+esc((j.thread||'').slice(0,18))+'），等待 CLI 消费</div></div>';
-    }catch(err){banner.innerHTML='<div class="callout warn"><div>'+esc('Codex 排队异常：')+esc(String(err))+'</div></div>';}
-    return;
-  }
   const body=new URLSearchParams({token:TOKEN,text:text,overrides:overrides||'',lang:LANG});
   try{const r=await fetch('/api/input',{method:'POST',body:body});const j=await r.json();
     if(!j.ok)banner.innerHTML='<div class="callout warn"><div>'+esc(T.enqueue_failed)+esc(j.error||'unknown')+'</div></div>';
@@ -901,22 +864,17 @@ document.getElementById('f').addEventListener('submit',async e=>{
            .replace("__LANG_EN_ACTIVE__", "active" if code == "en" else "")
            .replace("__LAST_BACKFILLED__", "null" if last_backfilled is None else ("true" if last_backfilled else "false"))
            .replace("__STATUS__", status_json)
-           .replace("__MODE__", "codex" if is_codex else "manager")
-           .replace("__CODEX_THREAD__", json.dumps(codex_thread))
-           .replace("__CODEX_OFFSET__", str(int(codex_offset or 0)))
-           .replace("__CODEX_BANNER__", codex_banner)
-           .replace("__MANAGER_NAV_ACTIVE__", "" if is_codex else "active")
-           .replace("__CODEX_NAV_ACTIVE__", "active" if is_codex else ""))
+           .replace("__MODE__", "manager")
+           .replace("__CODEX_BANNER__", codex_banner))
     for key, value in bundle.items():
         if isinstance(value, str):
             out = out.replace("__T_" + key.upper() + "__", html.escape(value))
     return out
 
 
-def make_handler(queue, token, wake_cmd=None, poll_ms=1500, bridge=None):
+def make_handler(queue, token, wake_cmd=None, poll_ms=1500):
     convo = ConversationLog(queue.store)
     trace = ActionTrace(queue.store)
-    bridge = bridge or CodexBridge({}, base=queue.store.root)
     cached_css = _design_css()
 
     class Handler(BaseHTTPRequestHandler):
@@ -984,7 +942,6 @@ def make_handler(queue, token, wake_cmd=None, poll_ms=1500, bridge=None):
             u = urlparse(self.path)
             q = parse_qs(u.query)
             lang = q.get("lang", ["zh"])[0]
-            mode = "codex" if q.get("mode", ["manager"])[0] == "codex" else "manager"
             if u.path in ("/", "/index.html"):
                 snap = convo.read_since_offset(limit=600)
                 tsnap = trace.read_since_offset(limit=1500)
@@ -993,8 +950,7 @@ def make_handler(queue, token, wake_cmd=None, poll_ms=1500, bridge=None):
                     initial_items=snap["items"], initial_offset=snap["offset"],
                     initial_trace=tsnap["items"], trace_offset=tsnap["offset"],
                     queue_state=queue_snapshot(queue),
-                    status=lightweight_status(queue, lang), lang=lang,
-                    mode=mode, bridge=bridge),
+                    status=lightweight_status(queue, lang), lang=lang),
                     "text/html; charset=utf-8")
             if u.path.startswith("/dashboard"):
                 res = self._static_dashboard(u.path)
@@ -1026,16 +982,6 @@ def make_handler(queue, token, wake_cmd=None, poll_ms=1500, bridge=None):
                 reps = queue.replies_since(since)
                 return self._send(200, {"ok": True, "replies": reps,
                                         "stats": queue.stats()}, "application/json")
-            if u.path == "/api/codex/status":
-                if (self.headers.get("X-Token") or q.get("token", [""])[0]) != token:
-                    return self._send(401, {"ok": False, "error": "unauthorized"}, "application/json")
-                return self._send(200, bridge.status(), "application/json")
-            if u.path == "/api/codex/stream":
-                if (self.headers.get("X-Token") or q.get("token", [""])[0]) != token:
-                    return self._send(401, {"ok": False, "error": "unauthorized"}, "application/json")
-                tid = q.get("thread", [""])[0] or None
-                off = int(q.get("offset", ["0"])[0] or 0)
-                return self._send(200, bridge.read_stream(thread=tid, offset=off), "application/json")
             return self._send(404, {"ok": False, "error": "not_found"}, "application/json")
 
         def do_POST(self):
@@ -1043,12 +989,6 @@ def make_handler(queue, token, wake_cmd=None, poll_ms=1500, bridge=None):
             if not self._auth(form):
                 return self._send(401, {"ok": False, "error": "unauthorized"}, "application/json")
             path = urlparse(self.path).path
-            if path == "/api/codex/send":
-                text = (form.get("text") or [""])[0]
-                tid = (form.get("thread") or [""])[0] or None
-                resume = str((form.get("resume") or ["0"])[0]).lower() in ("1", "true", "yes")
-                res = bridge.send(text, thread=tid, resume=resume)
-                return self._send(200 if res.get("ok") else 400, res, "application/json")
             if path == "/api/input":
                 text = (form.get("text") or [""])[0]
                 ov = [x.strip() for x in (form.get("overrides") or [""])[0].split(",") if x.strip()]
@@ -1102,9 +1042,8 @@ def start_input_server(base=None, host="127.0.0.1", port=8792, wake_cmd="default
     token = get_token()
     cfg = cfg if cfg is not None else (
         json.loads((base / "config.json").read_text(encoding="utf-8")) if (base / "config.json").exists() else {})
-    bridge = CodexBridge(cfg, base=base)
     srv = HTTPServer((host, port), make_handler(queue, token, wake_cmd=wake_cmd,
-                                               poll_ms=poll_ms, bridge=bridge))
+                                               poll_ms=poll_ms))
     PID_PATH.write_text(str(os.getpid()) + "\n", encoding="utf-8")
     print(f"ManagerAgent 在线输入框: http://{host}:{port}/  token={token}  (会话时间线+按输入唤醒)", flush=True)
     return srv
