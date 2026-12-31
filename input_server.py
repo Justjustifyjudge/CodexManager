@@ -74,9 +74,11 @@ def lightweight_status(queue, lang="zh"):
     store = queue.store
     try:
         st = store.load_json(store.path("state.json"), {}) or {}
+        cfg = store.load_json(store.path("config.json"), {}) or {}
+        project_name = cfg.get("project") or "DemoProject"
         tree = store.load_json(store.path("direction_tree/tree.json"), {}) or {}
         projects = tree.get("projects") or {}
-        p = projects.get("DemoProject") or (next(iter(projects.values()), {}) if projects else {})
+        p = projects.get(project_name) or (next(iter(projects.values()), {}) if projects else {})
         presence = store.load_json(store.path("human_presence.json"), {"mode": "online"}) or {}
         questions = store.load_json(store.path("pending_questions.json"), {"items": []}) or {}
         pending_q = len([x for x in (questions.get("items") or []) if x.get("state") == "pending"])
@@ -84,11 +86,11 @@ def lightweight_status(queue, lang="zh"):
         pending_r = len([x for x in reviews if x.get("state") == "pending"])
         ca = st.get("codex_activity") or {}
         return {
-            "project": p.get("project") or "DemoProject",
+            "project": p.get("project") or project_name,
             "node": p.get("current_node") or "n_000_root",
             "branch": p.get("current_branch"),
             "rollback_point": p.get("rollback_point"),
-            "key_node_count": len(p.get("nodes") or []),
+            "key_node_count": int(p.get("key_node_count", max(0, len(p.get("nodes") or []) - 1))),
             "presence": presence.get("mode", "online"),
             "pending_reviews": pending_r,
             "pending_questions": pending_q,
@@ -104,7 +106,7 @@ def lightweight_status(queue, lang="zh"):
             "codex_resident": ca.get("resident_process_count", 0),
         }
     except Exception:
-        return {"project": "DemoProject", "presence": "online", "pending_messages": 0,
+        return {"project": "TaCo", "presence": "online", "pending_messages": 0,
                 "last_skip_label": "-", "codex_model_working": False}
 
 
@@ -855,7 +857,7 @@ def make_handler(queue, token, wake_cmd=None, poll_ms=1500):
     return Handler
 
 
-def start_input_server(base=None, host="127.0.0.1", port=8792, wake_cmd="default", poll_ms=1500):
+def start_input_server(base=None, host="127.0.0.1", port=17892, wake_cmd="default", poll_ms=1500):
     base = Path(base or BASE).resolve()
     store = Store(base, verbose=False)
     queue = MessageQueue(store)
@@ -871,7 +873,7 @@ def main():
     ib = cfg.get("input_box", {}) or {}
     hc = cfg.get("human_channel", {}) or {}
     host = ib.get("host", hc.get("ui_host", "127.0.0.1"))
-    port = int(ib.get("port", hc.get("ui_port", 8792)))
+    port = int(ib.get("port", hc.get("ui_port", 17892)))
     poll_ms = int(float(ib.get("poll_seconds", 1.5)) * 1000)
     srv = start_input_server(host=host, port=port, poll_ms=poll_ms)
     try:

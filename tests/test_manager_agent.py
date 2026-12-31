@@ -964,6 +964,19 @@ class TestI18N(TestBase):
         self.assertIn("no judge context", tail["text"])
         self.assertNotIn("排队准备递交", tail["text"])
 
+    def test_status_key_node_count_matches_tree(self):
+        from input_server import lightweight_status
+        self.k.tree.project(self.k.project)
+        t = self.k.tree.load()
+        p = t["projects"][self.k.project]
+        p["nodes"] = ["n_000_root", "n_001_alpha"]
+        p["key_node_count"] = 1
+        self.k.tree.save(t)
+        st = lightweight_status(self.k.inbox)
+        self.assertEqual(st["key_node_count"], 1)
+        self.assertEqual(st["project"], self.k.project)
+        self.assertEqual(st["key_node_count"], self.k.tree.get_tree_state(self.k.project)["key_node_count"])
+
     def test_api_status_and_page_language(self):
         from input_server import make_handler
         srv = HTTPServer(("127.0.0.1", 0), make_handler(self.k.inbox, "tok", wake_cmd=None))
