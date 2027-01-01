@@ -401,7 +401,8 @@ class TestMessageQueue(TestBase):
         self.k.render_dashboard()
         html_text = self.k.store.path("dashboard.html").read_text(encoding="utf-8")
         self.assertIn("由 Manager 绘制的静态产物", html_text)
-        self.assertIn("方向环境树", html_text)
+        self.assertIn("方向树", html_text)
+        self.assertIn('data-nav-order="chat,codex,board,tree,plans,activity"', html_text)
         self.assertIn("在线输入回执", html_text)
 
 
@@ -419,8 +420,9 @@ class TestInputServer(TestBase):
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
             conn.request("GET", "/")
             page = conn.getresponse().read().decode("utf-8")
-            self.assertIn("ManagerAgent 人机对话", page)
-            self.assertIn('href="/dashboard?lang=zh"', page)
+            self.assertIn("<span>ManagerAgent</span>", page)
+            self.assertIn('data-nav-order="chat,codex,board,tree,plans,activity"', page)
+            self.assertIn('href="/dashboard/index.html?lang=zh"', page)
             # v10 主对话流 + 侧栏治理与排队；输入条为 flex 独立行，不覆盖会话
             self.assertIn('class="chat-page"', page)
             self.assertIn('id="thread"', page)
@@ -429,15 +431,16 @@ class TestInputServer(TestBase):
             self.assertIn("body.chat-page .composer { position: relative; bottom: auto; flex: 0 0 auto; }", page)
             self.assertIn("跳过原因", page)
             # 输入框页面不承载看板维护
-            self.assertNotIn("静态项目看板</title>", page)
+            self.assertNotIn("项目看板 · ManagerAgent</title>", page)
             self.k.render_dashboard()
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
             conn.request("GET", "/dashboard")
             dash_resp = conn.getresponse()
             dash = dash_resp.read().decode("utf-8")
             self.assertEqual(dash_resp.status, 200)
-            self.assertIn("静态项目看板</title>", dash)
-            self.assertIn("方向环境树", dash)
+            self.assertIn("项目看板 · ManagerAgent</title>", dash)
+            self.assertIn("方向树", dash)
+            self.assertIn('data-nav-order="chat,codex,board,tree,plans,activity"', dash)
             for page_path in ("/dashboard/tree.html", "/dashboard/plans.html", "/dashboard/activity.html"):
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 conn.request("GET", page_path)
@@ -931,7 +934,8 @@ class TestTreeAlignmentAndView(TestBase):
         self.assertIn("tree-hierarchy", page)
         self.assertIn("tree-branch depth-1", page)
         self.assertIn("tree-item current", page)
-        self.assertIn("执行步骤", page)
+        self.assertIn("父子阶段 · 父快照冻结可回滚", page)
+        self.assertIn('data-nav-order="chat,codex,board,tree,plans,activity"', page)
         self.assertIn("基线事实", page)
         self.assertIn("方向陈述4", page)
         idx = (Path(out["site_dir"]) / "index.html").read_text(encoding="utf-8")
@@ -948,8 +952,9 @@ class TestI18N(TestBase):
         self.assertIn("Conversation with Manager", en)
         self.assertIn("Hide system audits", en)
         self.assertIn("Force submit", en)
-        self.assertIn('href="/?mode=manager&lang=zh"', en)
-        self.assertIn('href="/?mode=manager&lang=en"', en)
+        self.assertIn('href="/?mode=manager&amp;lang=zh"', en)
+        self.assertIn('href="/?mode=manager&amp;lang=en"', en)
+        self.assertIn('data-nav-order="chat,codex,board,tree,plans,activity"', en)
         self.assertNotIn("与 Manager 对话", en)
         self.assertNotIn("__T_", en)
         zh = render_input_page("tok", lang="zh")
@@ -1174,6 +1179,48 @@ class TestHandoffAndReviewBanner(TestBase):
         h2 = handle_message(self.k, {"seq": 3, "text": "/handoff human"})
         self.assertTrue(h2["ok"])
         self.assertEqual(self.k.state()["handoff_mode"], "--human-handoff")
+
+
+class TestUnifiedShell(TestBase):
+    """v17：在线对话与静态看板共享同一顶栏、导航顺序与子标题。"""
+
+    def test_identical_topbar_and_nav_across_all_pages(self):
+        import re
+        from input_server import render_input_page, make_handler
+        from shell import render_topbar
+        from store import Store
+        chat_zh = render_input_page("tok", lang="zh")
+        chat_en = render_input_page("tok", lang="en")
+        for active, code, page in (("chat", "zh", chat_zh), ("chat", "en", chat_en)):
+            bar = re.search(r"<header class=\"topbar\">.*?</header>", page, re.S).group(0)
+            self.assertEqual(bar, render_topbar(active, code,
+                                                meta=__import__("i18n").t(code, "low_resource")))
+        self.k.render_dashboard()
+        srv = HTTPServer(("127.0.0.1", 0), make_handler(self.k.inbox, "tok", wake_cmd=None))
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            port = srv.server_address[1]
+            paths = ["/dashboard", "/dashboard/tree.html", "/dashboard/plans.html",
+                     "/dashboard/activity.html"]
+            bars = []
+            for path in paths + [p + "?lang=en" for p in paths]:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", path)
+                html_text = conn.getresponse().read().decode("utf-8")
+                bars.append((path, re.search(r"<header class=\"topbar\">.*?</header>", html_text, re.S).group(0)))
+                self.assertIn('data-nav-order="chat,codex,board,tree,plans,activity"', html_text)
+            zh_bars = [b for p, b in bars if "lang=en" not in p]
+            en_bars = [b for p, b in bars if "lang=en" in p]
+            norm = lambda s: re.sub(r'href="/dashboard/[^"]*"', 'href="DASH"',
+                                    re.sub(r'class="active"', 'class=""', s))
+            self.assertEqual(len(set(norm(b) for b in zh_bars)), 1)
+            self.assertEqual(len(set(norm(b) for b in en_bars)), 1)
+            self.assertEqual(norm(zh_bars[0]), norm(render_topbar("board", "zh", meta="静态产物")))
+            self.assertEqual(norm(en_bars[0]), norm(render_topbar("board", "en", meta="Static view")))
+            self.assertEqual(zh_bars[0].count('class="active"'), en_bars[0].count('class="active"'))
+        finally:
+            srv.shutdown()
 
 
 if __name__ == "__main__":

@@ -11,6 +11,8 @@ import urllib.parse
 from pathlib import Path
 
 from store import clip, now_iso
+from i18n import dict_of, lang_of, t as tr
+from shell import render_topbar, render_page_head
 
 BASE = Path(__file__).resolve().parent
 
@@ -84,25 +86,14 @@ TREE_CSS = """
 """
 
 
-def _page(title, active, body, generated_at):
-    nav = [
-        ("index.html", "总览"),
-        ("tree.html", "方向树"),
-        ("plans.html", "方案与验收"),
-        ("activity.html", "运行与治理"),
-    ]
-    nav_html = "".join(
-        f'<a href="/dashboard/{f}" class="{"active" if f == active else ""}">{name}</a>'
-        for f, name in nav
-    )
-    return f"""<!doctype html><html lang="zh"><head><meta charset="utf-8">
+def _page(title, active, body, generated_at, lang="zh"):
+    code = lang_of(lang)
+    labels = dict_of(code)
+    topbar = render_topbar(active, code, meta=labels.get("static_artifact"))
+    return f"""<!doctype html><html lang="{code}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{esc(title)} · 静态项目看板</title><style>{_css()}\n{TREE_CSS}</style></head><body>
-<header class="topbar"><div class="topbar-inner">
-  <div class="brand"><span class="brand-mark">M</span><span>ManagerAgent</span><span class="brand-sub">方向环境树治理</span></div>
-  <nav class="nav">{nav_html}<a href="/">在线对话</a></nav>
-  <div class="topmeta"><span class="dot" style="color:var(--ok)"></span>静态产物</div>
-</div></header>
+<title>{esc(title)} · ManagerAgent</title><style>{_css()}\n{TREE_CSS}</style></head><body class="board-page">
+{topbar}
 <main class="shell">{body}
 <div class="foot">由 Manager 绘制的静态产物 · dashboard.json 生成于 {esc(generated_at, 40)} · 渲染于 {esc(now_iso(), 40)}</div>
 </main><script>{_js()}</script></body></html>"""
@@ -399,11 +390,12 @@ def _codex_panel(st):
     )
 
 
-def render_dashboard(store, dashboard_path=None, inbox=None, html_path=None):
+def render_dashboard(store, dashboard_path=None, inbox=None, html_path=None, lang="zh"):
     dash_path = Path(dashboard_path or store.path("dashboard.json"))
     out_path = Path(html_path or store.path("dashboard.html"))
     site_dir = out_path.parent / "dashboard"
     dash = store.load_json(dash_path, {})
+    code = lang_of(lang)
     projects = dash.get("projects", [])
     p = projects[0] if projects else {}
     nodes = p.get("tree", [])
@@ -438,9 +430,7 @@ def render_dashboard(store, dashboard_path=None, inbox=None, html_path=None):
     facts_html = ('<ul class="tree-facts">' + "".join("<li>" + esc(f, 400) + "</li>" for f in facts[:12]) + "</ul>"
                   if facts else '<div class="empty">暂无基线事实，可在在线对话执行 /init</div>')
     overview = f"""
-<div class="page-head"><div><h1>{esc(p.get('project'), 40)} · 项目总览</h1>
-<p>方向权威归人 · 托管判断力归 DS · Manager 维护稀疏方向环境树与可回滚快照</p></div>
-<div class="actions"><a class="btn" href="/">打开在线对话</a></div></div>
+{render_page_head(tr(code, 'nav_board'), tr(code, 'sub_board'), '<a class="btn" href="/?mode=manager&lang=' + code + '">' + esc(tr(code, 'nav_chat')) + '</a>')}
 <div class="kpis">{kpis}</div>
 {review_html}
 <div class="grid grid-main section-gap">
@@ -470,10 +460,7 @@ def render_dashboard(store, dashboard_path=None, inbox=None, html_path=None):
 </div>"""
 
     tree_page = f"""
-<div class="page-head"><div><h1>方向环境树</h1>
-<p>按父子阶段串联 · 父快照冻结保留可回滚 · 展开任意节点可看它的执行步骤、对话、方案与派发</p></div>
-<div class="actions"><input class="input" style="width:220px" placeholder="筛选节点或工作..." data-filter-input="#tree-list">
-<span class="small muted" data-filter-count></span></div></div>
+{render_page_head(tr(code, 'nav_tree'), tr(code, 'sub_tree'), '<input class="input" style="width:220px" placeholder="' + esc(tr(code, 'filter_tree')) + '" data-filter-input="#tree-list"><span class="small muted" data-filter-count></span>')}
 <div class="kpis">{_kpi('关键节点', p.get('key_node_count', 0), '按阶段串联', 'accent')}{_kpi('活跃枝', p.get('active_branch_count', 0), '硬上限 2')}
 {_kpi('当前节点', p.get('current_node'), esc(p.get('current_direction_statement') or p.get('current_branch') or '主干', 80))}{_kpi('待裁决', len(pending_items), '需人确认', 'warn' if pending_items else 'ok')}</div>
 {_branch_snapshot_html(p)}
@@ -484,10 +471,7 @@ def render_dashboard(store, dashboard_path=None, inbox=None, html_path=None):
   <div class="card-body">{facts_html}</div></div>"""
 
     plans_page = f"""
-<div class="page-head"><div><h1>方案台账与验收</h1>
-<p>多方案并行，完成度由验收条目推导，不虚报百分比</p></div>
-<div class="actions"><input class="input" style="width:220px" placeholder="筛选方案..." data-filter-input="#plan-list">
-<span class="small muted" data-filter-count></span></div></div>
+{render_page_head(tr(code, 'nav_plans'), tr(code, 'sub_plans'), '<input class="input" style="width:220px" placeholder="' + esc(tr(code, 'filter_plans')) + '" data-filter-input="#plan-list"><span class="small muted" data-filter-count></span>')}
 <div class="kpis">{_kpi('方案数', len(plans), '', 'accent')}{_kpi('已验收条目', f'{done_total}/{crit_total}', '验收驱动')}
 {_kpi('冲突 / 待裁决', len(p.get('conflicts') or []) + len(pending_items), '', 'warn' if (p.get('conflicts') or pending_items) else 'ok')}</div>
 <div class="card"><div class="card-head"><h2>方案列表</h2></div><div class="card-body" id="plan-list">{_plan_blocks(plans)}</div></div>
@@ -496,8 +480,7 @@ def render_dashboard(store, dashboard_path=None, inbox=None, html_path=None):
 </div></div>"""
 
     activity_page = f"""
-<div class="page-head"><div><h1>运行与治理</h1>
-<p>周期状态、Codex 模型工作判定、在线输入回执与人方向指令时间线</p></div></div>
+{render_page_head(tr(code, 'nav_activity'), tr(code, 'sub_activity'))}
 <div class="kpis">{_kpi('总周期', st.get('total_cycles', 0), '', 'accent')}{_kpi('实际推进', st.get('total_advances', 0), '写 DS 上下文仅发生在推进时', 'ok')}
 {_kpi('最近跳过', esc(st.get('last_skip_reason') or '-', 40), esc(st.get('last_cycle_at') or '-', 30))}
 {_kpi('网络暂停', '暂停中' if st.get('paused_until') else '无', esc(st.get('paused_until') or '-', 30), 'warn' if st.get('paused_until') else 'ok')}</div>
@@ -513,10 +496,10 @@ def render_dashboard(store, dashboard_path=None, inbox=None, html_path=None):
 </div>"""
 
     pages = {
-        "index.html": _page("静态项目看板 · 总览", "index.html", overview, gen),
-        "tree.html": _page("静态项目看板 · 方向树", "tree.html", tree_page, gen),
-        "plans.html": _page("静态项目看板 · 方案与验收", "plans.html", plans_page, gen),
-        "activity.html": _page("静态项目看板 · 运行与治理", "activity.html", activity_page, gen),
+        "index.html": _page(tr(code, "nav_board"), "board", overview, gen, code),
+        "tree.html": _page(tr(code, "nav_tree"), "tree", tree_page, gen, code),
+        "plans.html": _page(tr(code, "nav_plans"), "plans", plans_page, gen, code),
+        "activity.html": _page(tr(code, "nav_activity"), "activity", activity_page, gen, code),
     }
     site_dir.mkdir(parents=True, exist_ok=True)
     written = []

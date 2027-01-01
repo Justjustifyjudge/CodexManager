@@ -29,6 +29,7 @@ from inbox import MessageQueue
 from conversation import ConversationLog
 from action_trace import ActionTrace
 from i18n import dict_of, lang_of, t as tr
+from shell import render_topbar, active_from_path
 from store import Store, clip, redact
 
 TOKEN_PATH = BASE / "ui_token.txt"
@@ -489,49 +490,14 @@ def render_input_page(token, poll_ms=1500, initial_items=None, initial_offset=0,
     template = """<!doctype html><html lang="__LANG_CODE__"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>__T_BRAND__</title><style>__CSS__
-body.chat-page .topbar-inner{max-width:1440px}
-body.chat-page .nav a.active{background:var(--accent-soft);color:var(--accent);font-weight:600}
-.lang-switch{display:inline-flex;gap:3px;margin-right:10px;padding:2px;border:0.5px solid var(--border);border-radius:var(--radius-sm,8px)}
-.lang-switch a{font-size:11px;padding:1px 7px;border-radius:5px;color:var(--muted)}
-.lang-switch a.active{background:var(--accent-soft);color:var(--accent);font-weight:600}
 .thread-wrap{scroll-behavior:smooth}
-.origin-chip{display:inline-flex;align-items:center;font-size:10.5px;padding:1px 6px;border-radius:5px;background:var(--surface-3);color:var(--text-2);border:0.5px solid var(--border)}
-.origin-chip.accent{background:var(--accent-soft);color:var(--accent)}
-.origin-chip.manager{background:var(--manager-soft);color:var(--manager)}
-.origin-chip.muted{background:transparent;color:var(--muted)}
-.chat-sep{display:flex;align-items:center;gap:8px;margin:10px 0 6px;font-size:10.5px;color:var(--muted)}
-.chat-sep::after{content:"";flex:1;height:1px;background:var(--border)}
-.hide-sys .chat-msg[data-origin="system_audit"], .hide-sys .chat-msg.system{display:none}
-.hide-sys .dialog-item:has(> .chat-msg.system){display:none}
-.pane-toggle{display:flex;align-items:center;gap:5px;font-size:11px;color:var(--muted);cursor:pointer;white-space:nowrap}
-.pane-toggle input{margin:0}
-.trace-slot{margin:0 0 10px 38px}
-.trace-box{border:0.5px solid var(--border);border-radius:var(--radius-sm,8px);background:var(--surface-3);padding:5px 9px;font-size:11px;color:var(--text-2)}
-.trace-box summary{cursor:pointer;color:var(--text-2);font-weight:500}
-.trace-list{margin-top:6px;display:flex;flex-direction:column;gap:4px}
-.trace-row{display:flex;align-items:baseline;gap:7px;line-height:1.45;color:var(--text-2)}
-.trace-dot{width:6px;height:6px;border-radius:50%;background:var(--ok);flex:0 0 auto}
-.trace-dot.fail{background:var(--warn)}
-.trace-ts{margin-left:auto;color:var(--muted)}
-.queue-actions{display:flex;align-items:center;gap:7px;margin-top:6px;padding:6px 9px;border:0.5px dashed var(--warn);border-radius:var(--border-radius-md);background:var(--warn-soft)}
-.queue-actions .btn{padding:3px 9px;font-size:11px}
-.queue-empty{font-size:11px;color:var(--muted);line-height:1.6}
-.queue-item{padding:7px 9px;margin-bottom:6px;border:0.5px solid var(--border);border-radius:var(--border-radius-md);background:var(--background);font-size:11.5px;line-height:1.5}
-.review-row{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:7px;padding-top:6px;border-top:1px solid color-mix(in srgb, var(--border) 70%, transparent);font-size:12px}
-.review-row .btn{padding:3px 9px;font-size:11px}
 </style></head><body class="chat-page">
-<header class="topbar"><div class="topbar-inner">
-  <div class="brand"><span class="brand-mark">&gt;</span><span>__T_BRAND__</span>
-  <span class="brand-sub">__T_BRAND_SUB__</span></div>
-  <nav class="nav"><a href="/?mode=manager&lang=__LANG_CODE__" class="__MANAGER_NAV_ACTIVE__">__T_NAV_CHAT__</a><a href="/dashboard?lang=__LANG_CODE__">__T_NAV_BOARD__</a>
-    <a href="/dashboard/tree.html?lang=__LANG_CODE__">__T_NAV_TREE__</a><a href="/dashboard/activity.html?lang=__LANG_CODE__">__T_NAV_ACTIVITY__</a></nav>
-  <div class="topmeta"><span class="lang-switch"><a href="/?mode=__MODE__&lang=zh" class="__LANG_ZH_ACTIVE__">中文</a><a href="/?mode=__MODE__&lang=en" class="__LANG_EN_ACTIVE__">EN</a></span><span class="dot" style="color:var(--ok)"></span>__T_LOW_RESOURCE__</div>
-</div></header>
+__TOPBAR__
 <div class="chat-status" id="status"></div>
 <div class="chat-banner" id="banner">__CODEX_BANNER__</div>
 <div class="chat-main">
   <section class="chat-left">
-    <div class="pane-head"><div><h2>__T_PANE_CHAT_TITLE__</h2><span class="pane-sub">__T_PANE_CHAT_SUB__</span></div>
+    <div class="pane-head"><div><h2>__PAGE_TITLE__</h2><span class="pane-sub">__PAGE_SUB__</span></div>
       <div style="display:flex;align-items:center;gap:8px">
         <label class="pane-toggle"><input type="checkbox" id="hideSys" checked> __T_HIDE_SYS__</label>
         <span class="badge" id="eventCount">0</span></div></div>
@@ -913,6 +879,9 @@ document.getElementById('f').addEventListener('submit',async e=>{
 </script></body></html>"""
     out = (template
            .replace("__CSS__", _design_css())
+           .replace("__TOPBAR__", render_topbar("chat", code, meta=tr(code, "low_resource")))
+           .replace("__PAGE_TITLE__", html.escape(tr(code, "nav_chat")))
+           .replace("__PAGE_SUB__", html.escape(tr(code, "sub_chat")))
            .replace("__MD_MATH__", _md_math_js())
            .replace("__I18N__", bundle_json)
            .replace("__THREAD__", thread_html)
@@ -976,7 +945,7 @@ def make_handler(queue, token, wake_cmd=None, poll_ms=1500):
             except Exception as e:
                 return {"woke": False, "error": redact(str(e))[:200]}
 
-        def _static_dashboard(self, path):
+        def _static_dashboard(self, path, lang="zh"):
             """只读直出 Manager 渲染的静态站点文件（I15：本服务不绘制看板）。"""
             allowed = {"dashboard.html", "dashboard/index.html", "dashboard/tree.html",
                        "dashboard/plans.html", "dashboard/activity.html",
@@ -999,7 +968,15 @@ def make_handler(queue, token, wake_cmd=None, poll_ms=1500):
                 return None
             ctype = "text/css; charset=utf-8" if rel.endswith(".css") else (
                 "application/javascript; charset=utf-8" if rel.endswith(".js") else "text/html; charset=utf-8")
-            return self._send(200, p.read_text(encoding="utf-8"), ctype)
+            text = p.read_text(encoding="utf-8")
+            if ctype.startswith("text/html"):
+                import re as _re
+                code = lang_of(lang)
+                text = _re.sub(r"<html lang=\"[a-z]+\">", '<html lang="' + code + '">', text, count=1)
+                bar = render_topbar(active_from_path(path), code, meta=tr(code, "static_artifact"))
+                text = _re.sub(r"<header class=\"topbar\">.*?</header>", lambda _m: bar,
+                               text, count=1, flags=_re.S)
+            return self._send(200, text, ctype)
 
         def do_GET(self):
             u = urlparse(self.path)
@@ -1016,7 +993,7 @@ def make_handler(queue, token, wake_cmd=None, poll_ms=1500):
                     status=lightweight_status(queue, lang), lang=lang),
                     "text/html; charset=utf-8")
             if u.path.startswith("/dashboard"):
-                res = self._static_dashboard(u.path)
+                res = self._static_dashboard(u.path, q.get("lang", ["zh"])[0])
                 if res is not None:
                     return res
                 return self._send(404, "看板尚未生成", "text/plain; charset=utf-8")
