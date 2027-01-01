@@ -89,6 +89,7 @@ class ProgressLedger:
         view = self.ctx_mgr.store.load_json(self.ctx_mgr.compiled_path, {})
         cp = self.ctx_mgr.load_checkpoint()
         cur_snap = self.tree.load_snapshot(project, ts["current_node"]) or {}
+        handoff_pending = self.tree.pending_handoff_branches(project)
         work = self._node_work(ts, pd, p_tree)
         nodes_with_work = [{**n, "work": work.get(n["node_id"], {})} for n in ts["nodes"]]
         dashboard = {
@@ -104,6 +105,16 @@ class ProgressLedger:
                 "active_branch_count": ts["active_branch_count"],
                 "pending_human_reviews": len(pending),
                 "current_direction_statement": cur_snap.get("direction_statement"),
+                "current_snapshot": {
+                    "node_id": cur_snap.get("node_id"),
+                    "parent_node_id": cur_snap.get("parent_node_id"),
+                    "handoff": cur_snap.get("handoff"),
+                    "parent_snapshot": cur_snap.get("parent_snapshot"),
+                    "repo_tree_hash": (cur_snap.get("repo_state") or {}).get("tree_hash"),
+                    "created_at": cur_snap.get("created_at"),
+                    "decision_owner": cur_snap.get("decision_owner"),
+                },
+                "pending_handoff_branches": handoff_pending,
                 "baseline_facts": (cp.get("facts") or [])[:30],
                 "guard": guard or {"redline_ok": True, "non_disruptive": True},
                 "tree": nodes_with_work,
@@ -112,10 +123,21 @@ class ProgressLedger:
                 "direction_origin": (ts["nodes"][-1].get("decision_owner") if ts["nodes"] else "system"),
             }],
             "pending_human_items": [
+                {"type": "handoff_review", "review_id": r["review_id"],
+                 "handoff": r.get("handoff"), "node_id": r.get("candidate_node_id") or r["node_id"],
+                 "branch_id": r.get("branch_id"), "selected_branch": r.get("selected_branch"),
+                 "alternatives": r.get("alternatives") or [],
+                 "parent_snapshot": r.get("parent_snapshot"),
+                 "rollback_point": r["rollback_point"], "reason": r["key_node_reason"],
+                 "context": r.get("context", "")}
+                for r in handoff_pending
+            ] + [
                 {"type": "offline_branch_review", "review_id": r["review_id"],
                  "node_id": r["node_id"], "branch_id": r["branch_id"],
                  "rollback_point": r["rollback_point"], "reason": r["key_node_reason"]}
                 for r in pending
+                if not (r.get("handoff") == "--human-handoff"
+                        and any(h.get("review_id") == r.get("review_id") for h in handoff_pending))
             ] + [
                 {"type": "ask_human", "qid": q["qid"], "question": q["question"],
                  "alternatives": q["alternatives"]}

@@ -169,6 +169,40 @@ def run_online_turn(k, rec, force=False):
                        turn_id=turn_id, backfilled=False)
         return {"ok": True, "text": reply or msg, "turn_id": turn_id, "a3_block": True}
 
+    handoff_mode = str(rec.get("handoff") or decision.get("handoff") or state.get("handoff_mode")
+                       or (k.cfg.get("autonomy") or {}).get("handoff_mode")
+                       or "--human-handoff")
+    if handoff_mode not in ("--human-handoff", "--manager-handoff"):
+        handoff_mode = "--human-handoff"
+    state["handoff_mode"] = handoff_mode
+
+    if auth["action"] in ("ask_human", "offline_branch") and decision.get("alternatives"):
+        tx = k.tree.open_handoff_branch(
+            k.project, decision["reason"], decision["alternatives"],
+            handoff=handoff_mode, selected_branch=auth.get("selected_branch") or decision.get("selected_branch"),
+            context=decision["reason"],
+        )
+        if tx.get("ok"):
+            state["last_skip_reason"] = "await_human" if tx.get("blocked") else None
+            k.save_state(state)
+            k.progress.record("handoff_branch", **{key: val for key, val in tx.items()
+                                                   if key not in ("branches", "alternatives")})
+            k.progress.derive_dashboard(state, guard)
+            trace.add(turn_id, seq, "handoff_branch",
+                      ("冻结父快照并阻塞等待人裁决：" + str(tx.get("review_id"))) if tx.get("blocked")
+                      else ("冻结父快照并自动选定方向：" + str(tx.get("selected_branch"))),
+                      result={key: val for key, val in tx.items() if key != "branches"})
+            msg = reply or (("已冻结父快照（" + str((tx.get("parent_snapshot") or {}).get("node_id")) +
+                             "），分支阻塞等待你的裁决：" + str(tx.get("review_id"))) if tx.get("blocked")
+                            else ("已冻结父快照并自动推进至 " + str(tx.get("node_id")) +
+                                  "，选定方向 " + str(tx.get("selected_branch"))))
+            k.convo.append("manager", "manager_reply", msg,
+                           {"seq": seq, "turn_id": turn_id, "transaction": tx, "handoff": handoff_mode},
+                           origin="manager_online_reply", inbox_seq=seq, reply_to=seq,
+                           turn_id=turn_id, backfilled=False)
+            return {"ok": True, "text": msg, "turn_id": turn_id, "transaction": tx,
+                    "handoff": handoff_mode, "blocked": bool(tx.get("blocked"))}
+
     if auth["action"] == "ask_human":
         q = k.human.ask(decision["reason"] or "关键节点方向分歧，请裁决 A/B 方向或回滚",
                         alternatives=decision["alternatives"], context=decision["reason"])

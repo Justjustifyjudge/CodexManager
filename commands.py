@@ -9,7 +9,7 @@ from online_turn import run_online_turn
 from store import clip, now_iso
 
 
-HELP = "命令：/init [--force] | /override <方向> | /confirm <review_id> | /rollback <node_id> | /presence online|offline | /pause | /resume | /tree | /status | /dashboard | /cycle | /help"
+HELP = "命令：/init [--force] | /override <方向> | /handoff human|manager | /confirm <review_id> [branch] | /resolve <qid> [说明] | /rollback <node_id> | /presence online|offline | /pause | /resume | /tree | /status | /dashboard | /cycle | /help"
 
 
 def apply_override(k, text, overrides=None):
@@ -57,11 +57,46 @@ def handle_message(k, rec, allow_cycle=True):
         if res["rolled_back"]:
             msg += "；已回滚至 " + str(res["rolled_back"]["to_node"]) + "（未执行 git reset）"
         return {"ok": True, "text": msg, "detail": {"superseded": res["superseded"]}}
+    if cmd == "/handoff":
+        mode = "--human-handoff" if arg.lower() in ("human", "--human-handoff", "阻塞") else (
+            "--manager-handoff" if arg.lower() in ("manager", "--manager-handoff", "自动") else "")
+        if not mode:
+            return {"ok": False, "text": "用法：/handoff human|manager"}
+        st = k.state()
+        st["handoff_mode"] = mode
+        k.save_state(st)
+        return {"ok": True, "text": "分支交接模式已设为 " + mode + ("（阻塞等待人裁决）" if mode == "--human-handoff" else "（保存快照后自动选定方向推进）")}
+    if cmd == "/resolve":
+        bits = arg.split(None, 1)
+        qid = bits[0] if bits else ""
+        note = bits[1] if len(bits) > 1 else "已由人处理"
+        if not qid:
+            return {"ok": False, "text": "用法：/resolve <qid> [说明]"}
+        res = k.human.answer(qid, note)
+        if "--manager-handoff" in note.lower():
+            st = k.state()
+            st["handoff_mode"] = "--manager-handoff"
+            k.save_state(st)
+        k.progress.derive_dashboard(k.state())
+        return {"ok": bool(res.get("ok")),
+                "text": ("已处理待裁决 " + qid + "：" + note) if res.get("ok") else ("处理失败：" + str(res.get("reason")))}
     if cmd == "/confirm":
-        res = k.tree.resolve_review(arg, action="confirm")
+        bits = arg.split(None, 1)
+        rid = bits[0] if bits else ""
+        chosen = bits[1].strip() if len(bits) > 1 else None
+        if k.tree.pending_handoff_branches(project) and any(
+                r.get("review_id") == rid for r in k.tree.pending_handoff_branches(project)):
+            res = k.tree.confirm_handoff_review(rid, chosen_branch=chosen)
+            if res.get("ok"):
+                k.progress.derive_dashboard(k.state())
+            return {"ok": bool(res.get("ok")),
+                    "text": ("已冻结父快照并确认分支 " + str(res.get("chosen_branch")) +
+                             " → " + str(res.get("node_id"))) if res.get("ok")
+                    else ("裁决失败：" + str(res.get("reason")))}
+        res = k.tree.resolve_review(rid, action="confirm")
         if res.get("ok"):
             k.progress.derive_dashboard(k.state())
-        return {"ok": bool(res.get("ok")), "text": "已确认离线枝：" + arg if res.get("ok") else "裁决失败：" + str(res.get("reason"))}
+        return {"ok": bool(res.get("ok")), "text": "已确认离线枝：" + rid if res.get("ok") else "裁决失败：" + str(res.get("reason"))}
     if cmd == "/rollback":
         res = k.tree.rollback_to(project, arg)
         if res.get("ok"):

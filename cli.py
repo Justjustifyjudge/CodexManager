@@ -50,6 +50,8 @@ def main():
     ap.add_argument("--init", action="store_true", help="仅建立会话偏移量基线")
     # 人机通道
     ap.add_argument("--say", type=str)
+    ap.add_argument("--handoff", choices=["human", "manager"], default=None,
+                    help="设置分支交接模式：human=--human-handoff 阻塞等待，manager=--manager-handoff 快照后自动推进")
     ap.add_argument("--override", type=str)
     ap.add_argument("--overrides", type=str, default="", help="逗号分隔覆盖键")
     ap.add_argument("--ask", type=str)

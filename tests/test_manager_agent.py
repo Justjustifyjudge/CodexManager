@@ -1107,5 +1107,74 @@ class TestRichDisplayAndIntervention(TestBase):
             srv.shutdown()
 
 
+class TestHandoffAndReviewBanner(TestBase):
+    """v16：--human-handoff / --manager-handoff 与可处理即消失的裁决条。"""
+
+    def _alts(self):
+        return [
+            {"branch_id": "b_alpha", "direction_statement": "方向 Alpha", "mutually_exclusive": True,
+             "direction_layer": "narrative", "acceptance_criteria": ["完成 Alpha 验收"]},
+            {"branch_id": "b_beta", "direction_statement": "方向 Beta", "mutually_exclusive": True,
+             "direction_layer": "narrative", "acceptance_criteria": ["完成 Beta 验收"]},
+        ]
+
+    def test_human_handoff_freezes_parent_and_blocks(self):
+        (self.repo / "README.md").write_text("version 2\n", encoding="utf-8")
+        self.k.tree.project(self.k.project)
+        parent = self.k.tree.get_tree_state(self.k.project)["current_node"]
+        tx = self.k.tree.open_handoff_branch(self.k.project, "阶段转换：互斥方向", self._alts(),
+                                             handoff="--human-handoff", selected_branch="b_alpha")
+        self.assertTrue(tx["ok"])
+        self.assertTrue(tx["blocked"])
+        self.assertEqual(self.k.tree.get_tree_state(self.k.project)["current_node"], parent)
+        ps = tx["parent_snapshot"]
+        self.assertTrue(str(ps["tree_hash"]).startswith("sha256:"))
+        self.assertEqual(len(self.k.tree.pending_handoff_branches(self.k.project)), 1)
+        done = self.k.tree.confirm_handoff_review(tx["review_id"], chosen_branch="b_beta")
+        self.assertTrue(done["ok"])
+        self.assertEqual(done["chosen_branch"], "b_beta")
+        self.assertEqual(self.k.tree.get_tree_state(self.k.project)["current_node"], tx["candidate_node"])
+        self.assertEqual(self.k.tree.get_tree_state(self.k.project)["current_branch"], "b_beta")
+        self.assertEqual(self.k.tree.pending_handoff_branches(self.k.project), [])
+        snap = self.k.tree.load_snapshot(self.k.project, tx["candidate_node"])
+        self.assertEqual(snap["handoff"], "--human-handoff")
+        self.assertEqual(snap["parent_snapshot"]["node_id"], parent)
+
+    def test_manager_handoff_auto_advances_after_snapshot(self):
+        (self.repo / "README.md").write_text("version 3\n", encoding="utf-8")
+        self.k.tree.project(self.k.project)
+        parent = self.k.tree.get_tree_state(self.k.project)["current_node"]
+        tx = self.k.tree.open_handoff_branch(self.k.project, "阶段转换：自动选定", self._alts(),
+                                             handoff="--manager-handoff", selected_branch="b_alpha")
+        self.assertTrue(tx["ok"])
+        self.assertFalse(tx["blocked"])
+        ts = self.k.tree.get_tree_state(self.k.project)
+        self.assertEqual(ts["current_node"], tx["node_id"])
+        self.assertEqual(ts["current_branch"], "b_alpha")
+        self.assertEqual(ts["rollback_point"], parent)
+        self.assertTrue(str(tx["parent_snapshot"]["tree_hash"]).startswith("sha256:"))
+        self.assertEqual(self.k.tree.pending_handoff_branches(self.k.project), [])
+        snap = self.k.tree.load_snapshot(self.k.project, tx["node_id"])
+        self.assertEqual(snap["handoff"], "--manager-handoff")
+
+    def test_status_pending_items_and_resolve_clears_banner(self):
+        from commands import handle_message
+        from input_server import lightweight_status
+        q = self.k.human.ask("请裁决方向", alternatives=[], context="等待人确认")
+        st = lightweight_status(self.k.inbox)
+        self.assertEqual(len(st["pending_items"]), 1)
+        self.assertEqual(st["pending_items"][0]["id"], q["qid"])
+        res = handle_message(self.k, {"seq": 1, "text": "/resolve " + q["qid"] + " 已由人确认"})
+        self.assertTrue(res["ok"])
+        st2 = lightweight_status(self.k.inbox)
+        self.assertEqual(st2["pending_items"], [])
+        h = handle_message(self.k, {"seq": 2, "text": "/handoff manager"})
+        self.assertTrue(h["ok"])
+        self.assertEqual(self.k.state()["handoff_mode"], "--manager-handoff")
+        h2 = handle_message(self.k, {"seq": 3, "text": "/handoff human"})
+        self.assertTrue(h2["ok"])
+        self.assertEqual(self.k.state()["handoff_mode"], "--human-handoff")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -738,6 +738,32 @@ class ManagerKernel:
             self._note("Manager 判定暂不推进（hold）：" + decision["reason"], role="manager")
             return {"action": "hold"}
 
+        brief_text = str(decision.get("user_brief") or decision.get("reason") or "")
+        handoff_mode = str(state.get("handoff_mode") or
+                           (self.cfg.get("autonomy") or {}).get("handoff_mode") or "--human-handoff")
+        if auth["action"] in ("ask_human", "offline_branch") and decision.get("alternatives"):
+            hmode = "--manager-handoff" if (auth["action"] == "offline_branch" and handoff_mode != "--human-handoff") else handoff_mode
+            tx = self.tree.open_handoff_branch(
+                self.project, decision["reason"], decision["alternatives"],
+                handoff=hmode, selected_branch=auth.get("selected_branch"),
+                context=(brief_text + "\n\n决策理由：" + decision["reason"]).strip(),
+            )
+            if tx.get("ok"):
+                state["last_skip_reason"] = "await_human" if tx.get("blocked") else None
+                self.save_state(state)
+                self.progress.record("handoff_branch", **{k2: v for k2, v in tx.items()
+                                                          if k2 not in ("branches", "alternatives")})
+                self.progress.derive_dashboard(state, guard)
+                self._note(brief_text or (("冻结父快照并阻塞等待裁决：" + str(tx.get("review_id")))
+                                          if tx.get("blocked")
+                                          else ("冻结父快照并自动推进：" + str(tx.get("node_id")) +
+                                                " / " + str(tx.get("selected_branch")))),
+                           role="manager", kind="manager_brief",
+                           detail={**{k2: v for k2, v in tx.items() if k2 != "branches"},
+                                   "handoff": hmode})
+                return {"action": "handoff_branch", "handoff": hmode, "blocked": bool(tx.get("blocked")),
+                        "transaction": tx}
+
         if auth["action"] == "ask_human":
             q = self.human.ask("关键节点方向分歧，请裁决 A/B 方向或回滚",
                                alternatives=decision["alternatives"], context=decision["reason"])

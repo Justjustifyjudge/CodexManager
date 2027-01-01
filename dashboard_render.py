@@ -7,6 +7,7 @@
 """
 import html
 import json
+import urllib.parse
 from pathlib import Path
 
 from store import clip, now_iso
@@ -212,7 +213,12 @@ def _node_card(n, depth, current_node):
         f'<div class="tree-field"><div class="k">关键节点理由</div><div class="v">{esc(n.get("reason"), 400)}</div></div>'
         f'<div class="tree-field"><div class="k">父节点 / 回滚点</div><div class="v mono">{esc(n.get("parent_node_id") or "-", 80)} / {esc(n.get("rollback_point") or "-", 80)}</div></div>'
         f'<div class="tree-field"><div class="k">来源 / 状态 / 时间</div><div class="v">{esc(n.get("decision_owner"), 50)} · {esc(state, 40)} · {esc(n.get("created_at"), 30)}</div></div>'
-        f'</div>'
+        + (f'<div class="tree-field"><div class="k">分支快照</div><div class="v mono">'
+           + esc(n.get("handoff") or "snapshot", 30) + " · "
+           + esc(str((n.get("parent_snapshot") or {}).get("node_id") or n.get("rollback_point") or "-"), 60)
+           + " · " + esc(str(n.get("repo_tree_hash") or "-")[:26], 30) + '</div></div>'
+           if (n.get("handoff") or n.get("parent_snapshot") or n.get("repo_tree_hash")) else "")
+        + '</div>'
         + (f'<div class="branch-list">{b_html}</div>' if b_html else "")
         + _work_blocks(work)
         + '</div></details>'
@@ -263,10 +269,77 @@ def _plan_blocks(plans):
     return "".join(out) or '<div class="empty">暂无方案台账</div>'
 
 
+def _branch_snapshot_html(p):
+    """方向树顶部：把分支处父快照与实际方向交接方式直接摆出来。"""
+    snap = p.get("current_snapshot") or {}
+    ps = snap.get("parent_snapshot") or {}
+    handoff = snap.get("handoff") or ""
+    mode_text = ("--human-handoff · 阻塞等待人裁决" if handoff == "--human-handoff" else
+                 "--manager-handoff · 保存父快照后自动选定方向" if handoff == "--manager-handoff" else
+                 "基线 / 直接推进")
+    body = (
+        f'<div class="row"><div class="row-main">'
+        f'<div class="row-title">当前方向 {esc(p.get("current_node"), 80)} '
+        f'{_badge("accent") if handoff == "--manager-handoff" else _badge("warn") if handoff == "--human-handoff" else ""}</div>'
+        f'<div class="row-sub">交接模式：{esc(mode_text, 80)} · 决策来源 {esc(snap.get("decision_owner") or p.get("direction_origin"), 40)}'
+        f' · 分支选定 {esc(p.get("current_branch") or "主干", 60)}</div>'
+        f'</div></div>'
+        f'<div class="row"><div class="row-main">'
+        f'<div class="row-title">分支处冻结的父快照</div>'
+        f'<div class="row-sub mono">父节点 {esc(ps.get("node_id") or snap.get("parent_node_id") or "-", 60)}'
+        f' · tree_hash {esc(str(ps.get("tree_hash") or snap.get("repo_tree_hash") or "-")[:28], 32)}'
+        f' · 冻结时间 {esc(ps.get("created_at") or snap.get("created_at") or "-", 30)}</div>'
+        f'</div></div>'
+    )
+    pending = p.get("pending_handoff_branches") or []
+    if pending:
+        r = pending[-1]
+        rps = r.get("parent_snapshot") or {}
+        alts = r.get("alternatives") or []
+        opts = " · ".join(
+            '<a href="/?mode=manager&cmd=' +
+            urllib.parse.quote('/confirm ' + str(r.get("review_id")) + ' ' + str(b.get("branch_id"))) +
+            '" class="btn sm">' + esc(b.get("branch_id"), 60) + '</a>'
+            for b in alts
+        )
+        body += (
+            f'<div class="callout warn" style="margin-top:8px"><div>'
+            f'<strong>阻塞中的 --human-handoff 分支 {esc(r.get("review_id"), 60)}</strong> · '
+            f'父快照 {esc(rps.get("node_id") or r.get("rollback_point"), 60)} '
+            f'<span class="mono">{esc(str(rps.get("tree_hash") or "-")[:24], 30)}</span>'
+            f'<div class="small" style="margin-top:4px">{esc(r.get("key_node_reason"), 240)}</div>'
+            f'<div class="small" style="margin-top:6px">快速裁决：{opts or "-"} '
+            f'<a href="/?mode=manager" class="btn sm primary">去对话页处理</a></div>'
+            f'</div></div>'
+        )
+    return ('<div class="card"><div class="card-head"><h2>分支快照与方向交接</h2>'
+            '<span class="small muted">父环境快照冻结保留 · 可回滚不删除</span></div>'
+            '<div class="card-body">' + body + '</div></div>')
+
+
 def _review_blocks(pending_items):
     out = []
     for r in pending_items:
-        if r.get("type") == "offline_branch_review":
+        if r.get("type") == "handoff_review":
+            ps = r.get("parent_snapshot") or {}
+            alts = r.get("alternatives") or []
+            opts = " · ".join(
+                f'<a href="/?mode=manager&cmd=' + urllib.parse.quote('/confirm ' + str(r.get("review_id")) + ' ' + str(b.get("branch_id"))) +
+                '" class="btn sm">' + esc(b.get("branch_id"), 60) + '</a>'
+                for b in alts
+            )
+            out.append(
+                f'<div class="callout warn" data-search="{esc(str(r.get("review_id")) + " " + str(r.get("reason")), 400)}">'
+                f'<div><strong>--human-handoff 阻塞等待裁决 {esc(r.get("review_id"), 60)}</strong> · '
+                f'父快照已冻结 {esc(ps.get("node_id") or r.get("rollback_point"), 60)} '
+                f'<span class="mono">{esc(str(ps.get("tree_hash") or "-")[:24], 30)}</span> · '
+                f'当前节点停在父节点，未自动推进'
+                f'<div class="small" style="margin-top:4px">{esc(r.get("reason"), 300)}</div>'
+                f'<div class="small" style="margin-top:6px">候选方向：{opts or "-"} '
+                f'<a href="/?mode=manager" class="btn sm primary">去对话页裁决</a></div>'
+                f'</div></div>'
+            )
+        elif r.get("type") == "offline_branch_review":
             rid = esc(r.get("review_id"), 60)
             out.append(
                 f'<div class="callout warn" data-search="{esc(rid + " " + str(r.get("reason")), 400)}">'
@@ -403,6 +476,7 @@ def render_dashboard(store, dashboard_path=None, inbox=None, html_path=None):
 <span class="small muted" data-filter-count></span></div></div>
 <div class="kpis">{_kpi('关键节点', p.get('key_node_count', 0), '按阶段串联', 'accent')}{_kpi('活跃枝', p.get('active_branch_count', 0), '硬上限 2')}
 {_kpi('当前节点', p.get('current_node'), esc(p.get('current_direction_statement') or p.get('current_branch') or '主干', 80))}{_kpi('待裁决', len(pending_items), '需人确认', 'warn' if pending_items else 'ok')}</div>
+{_branch_snapshot_html(p)}
 {review_html}
 <div class="card"><div class="card-head"><h2>节点层级与工作</h2><span class="small muted">来源：{esc(p.get('direction_origin'), 50)} · 当前节点 {esc(p.get('current_node'), 80)}</span></div>
   <div class="card-body" id="tree-list">{_tree_hierarchy(nodes, p.get('current_node'))}</div></div>

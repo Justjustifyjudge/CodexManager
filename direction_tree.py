@@ -366,6 +366,212 @@ class DirectionTree:
                          project=project, action=action, result=result, ds_context_written=False)
         return result
 
+    # ---------- 分支交接：--human-handoff / --manager-handoff ----------
+    def open_handoff_branch(self, project, key_node_reason, alternatives,
+                            handoff="--human-handoff", selected_branch=None,
+                            context="", repo_root=None, doc_root=None):
+        """分支处先冻结父快照；human 阻塞待人裁决，manager 自动选方向推进。"""
+        if handoff not in ("--human-handoff", "--manager-handoff"):
+            return {"ok": False, "reason": "invalid_handoff", "detail": handoff}
+        if not alternatives:
+            return {"ok": False, "reason": "no_alternatives"}
+        p = self.project(project)
+        ok, info = self.can_open_branch(project, key_node_reason, alternatives)
+        if not ok:
+            self.store.audit("branch_rejected", project=project, handoff=handoff, **info,
+                             ds_context_written=False)
+            return {"ok": False, handoff: True, **info}
+
+        parent_id = p.get("current_node") or p["root_node"]
+        parent_snap = self.load_snapshot(project, parent_id)
+        parent_created = False
+        if parent_snap is None:
+            idx = (p.get("nodes") or []).index(parent_id) if parent_id in (p.get("nodes") or []) else -1
+            grand = p["nodes"][idx - 1] if idx > 0 else None
+            parent_snap, _state = self.freeze_snapshot(
+                project, parent_id, parent_node_id=grand,
+                key_node_reason="分支前冻结父环境",
+                direction_statement=(self.load_snapshot(project, grand) or {}).get("direction_statement", "父节点方向")
+                if grand else "项目起点",
+                decision_owner="system", human_review_state="confirmed",
+                repo_root=repo_root, doc_root=doc_root,
+            )
+            parent_created = True
+        v_ok, v_reason = self.verify_rollback(project, parent_id)
+        if not v_ok:
+            return {"ok": False, "reason": "rollback_verify_failed", "detail": v_reason}
+
+        selected = next((a for a in alternatives if a.get("branch_id") == selected_branch), alternatives[0])
+        node_id = f"n_{int(p['key_node_count']) + 1:03d}_" + (
+            re.sub(r"[^a-z0-9]+", "_", str(key_node_reason)[:24].lower()).strip("_") or "handoff")
+        suffix = 1
+        while self.load_snapshot(project, node_id):
+            node_id = f"{node_id}_{suffix}"
+            suffix += 1
+        branches = [{
+            "branch_id": a.get("branch_id"),
+            "direction_statement": a.get("direction_statement", ""),
+            "direction_layer": a.get("direction_layer", "narrative"),
+            "acceptance_criteria": a.get("acceptance_criteria", []),
+            "mutually_exclusive": bool(a.get("mutually_exclusive")),
+            "state": ("active" if handoff == "--manager-handoff" and a.get("branch_id") == selected.get("branch_id")
+                      else ("candidate" if handoff == "--human-handoff" else "frozen")),
+            "score": a.get("score"),
+        } for a in alternatives]
+
+        parent_info = {
+            "node_id": parent_id, "created_at": parent_snap.get("created_at"),
+            "tree_hash": (parent_snap.get("repo_state") or {}).get("tree_hash"),
+            "doc_hash": (parent_snap.get("doc_state") or {}).get("tree_hash"),
+            "frozen_now": parent_created,
+        }
+
+        if handoff == "--human-handoff":
+            review_id = "r_" + now_iso().replace(":", "").replace("+", "_")
+            rec = {
+                "review_id": review_id, "project": project, "state": "pending",
+                "handoff": "--human-handoff", "created_at": now_iso(),
+                "node_id": node_id, "candidate_node_id": node_id,
+                "branch_id": selected.get("branch_id"),
+                "selected_branch": selected.get("branch_id"),
+                "alternatives": branches, "rollback_point": parent_id,
+                "parent_snapshot": parent_info,
+                "key_node_reason": clip(key_node_reason, 400),
+                "direction_statement": selected.get("direction_statement", ""),
+                "context": clip(context, 1200),
+            }
+            self.store.append_jsonl(self.pending_path, rec)
+            self.store.audit("handoff_branch_blocked", project=project, review_id=review_id,
+                             handoff=handoff, parent=parent_id, candidate=node_id,
+                             parent_tree_hash=parent_info["tree_hash"], ds_context_written=False)
+            return {"ok": True, "handoff": handoff, "blocked": True, "review_id": review_id,
+                    "parent_node": parent_id, "candidate_node": node_id,
+                    "parent_snapshot": parent_info, "selected_branch": selected.get("branch_id"),
+                    "branches": branches}
+
+        # --manager-handoff：保存快照后自动选择一个方向推进
+        snap, _state = self.freeze_snapshot(
+            project, node_id, parent_node_id=parent_id,
+            key_node_reason=key_node_reason,
+            direction_statement=selected.get("direction_statement", ""),
+            decision_owner="manager_handoff", human_review_state="confirmed",
+            branches=branches, plan_ids=selected.get("plan_ids", []),
+            repo_root=repo_root, doc_root=doc_root,
+        )
+        snap["handoff"] = "--manager-handoff"
+        snap["parent_snapshot"] = parent_info
+        self.store.write_json(self.snapshot_path(project, node_id), snap)
+        t = self.load()
+        p = t["projects"][project]
+        p["current_node"] = node_id
+        p["current_branch"] = selected.get("branch_id")
+        p["rollback_point"] = parent_id
+        p["key_node_count"] = int(p.get("key_node_count", 0)) + 1
+        if node_id not in p["nodes"]:
+            p["nodes"].append(node_id)
+        p.setdefault("parent_map", {})[node_id] = parent_id
+        for b in branches:
+            p["branches"][b["branch_id"]] = {**b, "node_id": node_id}
+        self.save(t)
+        self.store.append_jsonl(self.rollback_path, {
+            "ts": now_iso(), "project": project, "action": "branch_open",
+            "from_node": parent_id, "to_node": node_id,
+            "to_branch": selected.get("branch_id"),
+            "decision_owner": "manager_handoff", "human_review_state": "confirmed",
+            "handoff": "--manager-handoff", "rollback_point": parent_id,
+            "parent_tree_hash": parent_info["tree_hash"],
+            "reason": clip(key_node_reason, 400),
+        })
+        self.store.audit("handoff_branch_auto_advanced", project=project, node_id=node_id,
+                         handoff=handoff, parent=parent_id, selected=selected.get("branch_id"),
+                         parent_tree_hash=parent_info["tree_hash"], ds_context_written=False)
+        return {"ok": True, "handoff": handoff, "blocked": False, "node_id": node_id,
+                "parent_node": parent_id, "parent_snapshot": parent_info,
+                "selected_branch": selected.get("branch_id"), "branches": branches}
+
+    def confirm_handoff_review(self, review_id, chosen_branch=None):
+        """人裁决 --human-handoff 阻塞项：从已冻结父快照落地选定分支。"""
+        recs = self.store.read_jsonl(self.pending_path)
+        target = next((r for r in recs if r.get("review_id") == review_id and r.get("state") == "pending"), None)
+        if not target or target.get("handoff") != "--human-handoff":
+            return {"ok": False, "reason": "handoff_review_not_found"}
+        branches = target.get("alternatives") or []
+        chosen = chosen_branch or target.get("selected_branch") or (branches[0].get("branch_id") if branches else None)
+        chosen_rec = next((b for b in branches if b.get("branch_id") == chosen), None)
+        if not chosen_rec:
+            return {"ok": False, "reason": "chosen_branch_not_in_review"}
+
+        project = target["project"]
+        node_id = target.get("candidate_node_id") or target.get("node_id")
+        parent_id = target["rollback_point"]
+        final_branches = [{**b, "state": "active" if b.get("branch_id") == chosen else "frozen"} for b in branches]
+        self.freeze_snapshot(
+            project, node_id, parent_node_id=parent_id,
+            key_node_reason=target.get("key_node_reason", ""),
+            direction_statement=chosen_rec.get("direction_statement", ""),
+            decision_owner="human_confirmed", human_review_state="confirmed",
+            branches=final_branches, repo_root=(self.cfg.get("direction_tree") or {}).get("repo_root"),
+            doc_root=(self.cfg.get("direction_tree") or {}).get("doc_root"),
+        )
+        snap = self.load_snapshot(project, node_id)
+        snap["handoff"] = "--human-handoff"
+        snap["parent_snapshot"] = target.get("parent_snapshot")
+        self.store.write_json(self.snapshot_path(project, node_id), snap)
+
+        t = self.load()
+        p = t["projects"][project]
+        p["current_node"] = node_id
+        p["current_branch"] = chosen
+        p["rollback_point"] = parent_id
+        p["key_node_count"] = int(p.get("key_node_count", 0)) + 1
+        if node_id not in p["nodes"]:
+            p["nodes"].append(node_id)
+        p.setdefault("parent_map", {})[node_id] = parent_id
+        for b in final_branches:
+            p["branches"][b["branch_id"]] = {**b, "node_id": node_id}
+        self.save(t)
+        self.store.append_jsonl(self.rollback_path, {
+            "ts": now_iso(), "project": project, "action": "branch_open",
+            "from_node": parent_id, "to_node": node_id, "to_branch": chosen,
+            "decision_owner": "human_confirmed", "human_review_state": "confirmed",
+            "handoff": "--human-handoff", "rollback_point": parent_id,
+            "reason": clip(target.get("key_node_reason", ""), 400),
+        })
+        for r in recs:
+            if r.get("review_id") == review_id:
+                r["state"] = "confirmed"
+                r["resolved_at"] = now_iso()
+                r["resolution"] = "human_confirm"
+                r["chosen_branch"] = chosen
+        self.store.atomic_write(self.pending_path, "\n".join(
+            __import__("json").dumps(r, ensure_ascii=False) for r in recs) + ("\n" if recs else ""))
+        self.store.audit("handoff_review_resolved", review_id=review_id, chosen=chosen,
+                         node_id=node_id, ds_context_written=False)
+        return {"ok": True, "review_id": review_id, "node_id": node_id,
+                "chosen_branch": chosen, "rollback_point": parent_id}
+
+    def reject_handoff_review(self, review_id, reason="human rejected"):
+        recs = self.store.read_jsonl(self.pending_path)
+        hit = False
+        for r in recs:
+            if r.get("review_id") == review_id and r.get("state") == "pending":
+                r["state"] = "rolled_back"
+                r["resolved_at"] = now_iso()
+                r["resolution"] = "human_reject"
+                r["reject_reason"] = clip(reason, 300)
+                hit = True
+        if not hit:
+            return {"ok": False, "reason": "handoff_review_not_found"}
+        self.store.atomic_write(self.pending_path, "\n".join(
+            __import__("json").dumps(r, ensure_ascii=False) for r in recs) + ("\n" if recs else ""))
+        self.store.audit("handoff_review_rejected", review_id=review_id, ds_context_written=False)
+        return {"ok": True, "review_id": review_id, "state": "rolled_back"}
+
+    def pending_handoff_branches(self, project=None):
+        return [r for r in self.store.read_jsonl(self.pending_path)
+                if r.get("state") == "pending" and r.get("handoff") == "--human-handoff"
+                and (project is None or r.get("project") == project)]
+
     def rollback_to(self, project, node_id, reason="human directive"):
         """恢复治理视角：current_node/current_branch/rollback_point；绝不执行 git reset。"""
         snap = self.load_snapshot(project, node_id)
@@ -480,6 +686,9 @@ class DirectionTree:
                 "human_review_state": s.get("human_review_state"),
                 "rollback_point": s.get("rollback_point"),
                 "created_at": s.get("created_at"),
+                "handoff": s.get("handoff"),
+                "parent_snapshot": s.get("parent_snapshot"),
+                "repo_tree_hash": (s.get("repo_state") or {}).get("tree_hash"),
                 "branches": s.get("branches", []),
             })
         return {

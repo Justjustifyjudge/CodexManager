@@ -109,9 +109,38 @@ def lightweight_status(queue, lang="zh"):
         p = projects.get(project_name) or (next(iter(projects.values()), {}) if projects else {})
         presence = store.load_json(store.path("human_presence.json"), {"mode": "online"}) or {}
         questions = store.load_json(store.path("pending_questions.json"), {"items": []}) or {}
-        pending_q = len([x for x in (questions.get("items") or []) if x.get("state") == "pending"])
+        q_items = [x for x in (questions.get("items") or []) if x.get("state") == "pending"]
+        pending_q = len(q_items)
         reviews = store.read_jsonl(store.path("direction_tree/pending_review.jsonl"))
-        pending_r = len([x for x in reviews if x.get("state") == "pending"])
+        r_items = [x for x in reviews if x.get("state") == "pending"]
+        pending_r = len(r_items)
+        handoff_reviews = [r for r in r_items if r.get("handoff") == "--human-handoff"]
+        pending_items = []
+        for r in handoff_reviews:
+            pending_items.append({
+                "type": "handoff_review", "id": r.get("review_id"),
+                "question": r.get("key_node_reason") or "关键节点方向分歧",
+                "alternatives": [b.get("branch_id") for b in (r.get("alternatives") or [])],
+                "rollback_point": r.get("rollback_point"),
+                "parent_snapshot": r.get("parent_snapshot"),
+                "handoff": "--human-handoff",
+            })
+        for r in r_items:
+            if r in handoff_reviews:
+                continue
+            pending_items.append({
+                "type": "offline_branch_review", "id": r.get("review_id"),
+                "question": r.get("key_node_reason") or "离线自主枝待裁决",
+                "alternatives": [r.get("branch_id")] if r.get("branch_id") else [],
+                "rollback_point": r.get("rollback_point"),
+                "handoff": r.get("handoff"),
+            })
+        for q in q_items:
+            pending_items.append({
+                "type": "ask_human", "id": q.get("qid"),
+                "question": q.get("question") or "待协商",
+                "alternatives": q.get("alternatives") or [],
+            })
         ca = live_codex_activity(cfg)
         return {
             "project": p.get("project") or project_name,
@@ -122,6 +151,8 @@ def lightweight_status(queue, lang="zh"):
             "presence": presence.get("mode", "online"),
             "pending_reviews": pending_r,
             "pending_questions": pending_q,
+            "pending_items": pending_items,
+            "handoff_mode": st.get("handoff_mode") or (cfg.get("autonomy") or {}).get("handoff_mode") or "--human-handoff",
             "pending_messages": queue.stats()["pending"],
             "last_skip_reason": st.get("last_skip_reason"),
             "last_skip_label": tr(lang, "skip").get(str(st.get("last_skip_reason") or ""), st.get("last_skip_reason") or "-"),
@@ -486,6 +517,8 @@ body.chat-page .nav a.active{background:var(--accent-soft);color:var(--accent);f
 .queue-actions .btn{padding:3px 9px;font-size:11px}
 .queue-empty{font-size:11px;color:var(--muted);line-height:1.6}
 .queue-item{padding:7px 9px;margin-bottom:6px;border:0.5px solid var(--border);border-radius:var(--border-radius-md);background:var(--background);font-size:11.5px;line-height:1.5}
+.review-row{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:7px;padding-top:6px;border-top:1px solid color-mix(in srgb, var(--border) 70%, transparent);font-size:12px}
+.review-row .btn{padding:3px 9px;font-size:11px}
 </style></head><body class="chat-page">
 <header class="topbar"><div class="topbar-inner">
   <div class="brand"><span class="brand-mark">&gt;</span><span>__T_BRAND__</span>
@@ -600,6 +633,7 @@ function structured(txt){
 function sideCell(k,v,tone){return '<div class="side-cell"><div class="k">'+esc(k)+'</div><div class="v '+(tone||'')+'">'+esc(v)+'</div></div>';}
 function renderStatus(s){
   const pending=(s.pending_reviews||0)+(s.pending_questions||0);
+  const items=Array.isArray(s.pending_items)?s.pending_items:[];
   const F=LABEL;
   const codex=s.codex_model_working?T.codex_busy:T.codex_idle.replace('{n}',String(s.codex_resident||0));
   const pres=s.presence==='offline'?T.offline:T.online;
@@ -621,9 +655,30 @@ function renderStatus(s){
     sideCell('Codex', codex, s.codex_model_working?'warn':'ok'),
     sideCell(F.last_skip_reason, s.last_skip_label||'-', pending>0?'warn':'')
   ].join('');
-  banner.innerHTML=pending>0
-    ? '<div class="callout warn"><div><strong>'+esc(T.pending_banner.replace('{n}',String(pending)))+'</strong></div></div>'
-    : '';
+  renderPendingBanner(items,s);
+}
+function renderPendingBanner(items,s){
+  if(!items||!items.length){banner.innerHTML='';return;}
+  const hm=s.handoff_mode==='--manager-handoff'?T.handoff_manager:T.handoff_human;
+  let html='<div class="callout warn"><div><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'+
+    '<strong>'+esc(T.pending_banner.replace('{n}',String(items.length)))+'</strong>'+
+    '<span class="badge warn">'+esc(hm)+'</span>'+
+    '<a href="/dashboard/tree.html" class="btn sm">'+esc(T.open_tree)+'</a></div>';
+  for(const it of items.slice(0,3)){
+    html+='<div class="review-row"><span class="mono">'+esc(it.id||'')+'</span>'+
+      '<span>'+esc(String(it.question||'').slice(0,120))+'</span>';
+    if(it.type==='ask_human'){
+      html+='<button type="button" class="btn sm primary" data-cmd="'+esc('/resolve '+it.id+' --manager-handoff')+'">'+esc(T.resolve_auto)+'</button>'+
+        '<button type="button" class="btn sm" data-cmd="'+esc('/resolve '+it.id+' 已由人确认')+'">'+esc(T.resolve_done)+'</button>';
+    }else{
+      for(const b of (it.alternatives||[])){
+        html+='<button type="button" class="btn sm primary" data-cmd="'+esc('/confirm '+it.id+' '+b)+'">'+esc(T.pick_branch.replace('{branch}',b))+'</button>';
+      }
+      if(it.rollback_point)html+='<button type="button" class="btn sm" data-cmd="'+esc('/rollback '+it.rollback_point)+'">'+esc(T.rollback_btn)+'</button>';
+    }
+    html+='</div>';
+  }
+  banner.innerHTML=html+'</div></div>';
 }
 function dayDiv(container,day,state){
   if(!day)return;
@@ -828,6 +883,11 @@ document.addEventListener('submit',async e=>{
     poll();
   }catch(err){banner.innerHTML='<div class="callout warn"><div>'+esc(T.op_error)+esc(String(err))+'</div></div>';}
 });
+const INIT_CMD=new URLSearchParams(location.search).get('cmd');
+if(INIT_CMD&&MODE!=='codex'){
+  banner.innerHTML='<div class="callout"><div>'+esc(T.cmd_submitted.replace('{cmd}',INIT_CMD))+'</div></div>';
+  sendText(INIT_CMD,'');
+}
 setInterval(poll,POLL_MS);poll();
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll();});
 thread.addEventListener('scroll',()=>{pinBottom=(thread.scrollHeight-thread.scrollTop-thread.clientHeight<40);if(pinBottom)bottomBtn.style.display='none';});
@@ -839,7 +899,10 @@ async function sendText(text,overrides){
   }catch(err){banner.innerHTML='<div class="callout warn"><div>'+esc(T.enqueue_error)+esc(String(err))+'</div></div>';}
   poll();
 }
-document.querySelectorAll('.quick-cmds .chip').forEach(b=>b.addEventListener('click',()=>sendText(b.dataset.cmd,'')));
+document.addEventListener('click',e=>{
+  const b=e.target.closest('[data-cmd]');
+  if(b&&b.tagName!=='A'){banner.innerHTML='';sendText(b.dataset.cmd,'');}
+});
 document.getElementById('f').addEventListener('submit',async e=>{
   e.preventDefault();
   const t=document.getElementById('text'),ov=document.getElementById('overrides');
